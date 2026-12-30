@@ -97,6 +97,9 @@ const BASIC = {
   故障: ['先重新连一下试试', '重启过了吗', '换个设备试试，看是哪边的问题', '是突然这样的吗'],
   问: ['这个我还真不清楚', '我也想知道', '不太确定，等个懂的'],
 };
+// 角色自己的闲聊句里，整句是“表态但不挑”的，也能答这类问题；比中性兜底更像本人
+const EITHER = /^(我)?(觉得)?(都(行|可以|好|成|喜欢|ok)|随便|哪个都(行|可以|好)|看(你|你们|心情|情况)|(好|有点)?(难选|纠结))(啊|呀|吧|啦|哦|呢)?[~～。！!…]*$/i;
+const COMPATIBLE = { 二选一: EITHER, 要不要: EITHER };
 // 实测怎么接都不通顺的生造词，语料里有也不说
 const ODD = /^超约/;
 
@@ -634,8 +637,8 @@ export function createConductor(box, random = Math.random) {
     return kept;
   }
 
-  // heard：用户最近说过的话；styled：是否按口吻偏好挑选
-  function pickOption(pid, cat, slots, blocked, { heard = [], styled = false } = {}) {
+  // heard：用户最近说过的话；styled：是否按口吻偏好挑选；fit：只用整组都匹配的本角色语料
+  function pickOption(pid, cat, slots, blocked, { heard = [], styled = false, fit } = {}) {
     // 不把用户刚说的话换个标点再说一遍
     const echoes = (line) => {
       const n = norm(line);
@@ -654,7 +657,8 @@ export function createConductor(box, random = Math.random) {
       .filter((option) => option.length
         && option.every((line) => line && !ODD.test(line) && !blocked.has(norm(line)) && !echoes(line)));
     let options = usable(roles.get(pid).lines?.[cat]);
-    if (!options.length) options = usable(BASIC[cat]);
+    if (fit) options = options.filter((option) => option.every((line) => fit.test(line)));
+    else if (!options.length) options = usable(BASIC[cat]);
     if (!options.length) return [];
     const used = state.used.get(pid) ?? new Set();
     const key = (option) => `${cat}|${option.join('|')}`;
@@ -684,7 +688,7 @@ export function createConductor(box, random = Math.random) {
     const blocked = new Set(list.slice(-40).map((m) => norm(m.x)));
     const heard = list.slice(-12).filter((m) => m.human).map((m) => norm(m.x)).filter((t) => t.length >= 4);
     // 严肃时不按偏好筛掉关心的话
-    const take = (cat) => pickOption(pid, cat, slots, blocked, { heard, styled: !serious });
+    const take = (cat, fit) => pickOption(pid, cat, slots, blocked, { heard, styled: !serious, fit });
     let parts = [];
 
     if (plan.topic) {
@@ -704,7 +708,13 @@ export function createConductor(box, random = Math.random) {
           : plan.pending || (state.lastCat !== '泛' && random() < 0.35) ? ['泛'] : [];
     const chain = [main, second, ...fallback].filter((c) => c && !(serious && ['笑', '拆台', '离谱'].includes(c)));
     let used = '';
+    const fit = !serious && plan.pending ? COMPATIBLE[main] : undefined;
     for (const cat of chain) {
+      // 轮到中性兜底前，先看本角色有没有接得上的话；仍按原话题记账，避免再连发闲话
+      if (fit && cat === '问') {
+        parts = [...take('泛', fit)];
+        if (parts.length) { used = main; break; }
+      }
       parts = [...take(cat)];
       if (parts.length) { used = cat; break; }
     }
