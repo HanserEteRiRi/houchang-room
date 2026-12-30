@@ -45,7 +45,7 @@ export function createSettings(ctx) {
     const modeCaption = (value) => {
       const state = ctx.linkState();
       if (value === 'local') return state === 'connecting' ? '本地·取消' : null;
-      return { connecting: '连接中…', ok: 'GPT 已连', failed: '重试 GPT' }[state];
+      return { connecting: '连接中…', ready: '切回 GPT', ok: 'GPT 已连', failed: '重试 GPT' }[state];
     };
     const pickedCount = h('span', { class: 'group-side' });
     painters.push(() => {
