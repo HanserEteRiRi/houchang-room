@@ -15,9 +15,14 @@ export function createSettings(ctx) {
     return node;
   }
 
-  function segment(label, options, read, write) {
+  /** caption 可选：按当前状态改按钮文字 */
+  function segment(label, options, read, write, caption) {
     const nodes = options.map(([value, text]) => h('button', { text, onclick: () => write(value) }));
-    painters.push(() => nodes.forEach((node, i) => node.setAttribute('aria-pressed', String(options[i][0] === read()))));
+    painters.push(() => nodes.forEach((node, i) => {
+      const [value, text] = options[i];
+      if (caption) node.textContent = caption(value) ?? text;
+      node.setAttribute('aria-pressed', String(value === read()));
+    }));
     return h('div', { class: 'cell' }, h('span', { text: label }),
       h('div', { class: 'segment', role: 'group', 'aria-label': label }, nodes));
   }
@@ -36,7 +41,12 @@ export function createSettings(ctx) {
 
   function build() {
     built = true;
-    const modeNote = h('p', { class: 'cell-note' });
+    const modeNote = h('p', { class: 'cell-note', role: 'status' });
+    const modeCaption = (value) => {
+      const state = ctx.linkState();
+      if (value === 'local') return state === 'connecting' ? '本地·取消' : null;
+      return { connecting: '连接中…', ok: 'GPT 已连', failed: '重试 GPT' }[state];
+    };
     const pickedCount = h('span', { class: 'group-side' });
     painters.push(() => {
       modeNote.textContent = ctx.modeNote();
@@ -58,7 +68,7 @@ export function createSettings(ctx) {
     marks.mode = h('section', { class: 'group' },
       h('h2', { text: 'AI 回复' }),
       h('div', { class: 'card' },
-        segment('回复方式', [['local', '本地'], ['cloud', 'GPT']], () => cfg.mode, actions.setMode),
+        segment('回复方式', [['local', '本地'], ['cloud', 'GPT']], ctx.shownMode, actions.setMode, modeCaption),
         modeNote,
         toggle('让大家自己聊', () => ctx.autoOn(), actions.setAuto),
         segment('节奏', [['slow', '慢'], ['normal', '正常'], ['fast', '快']], () => cfg.speed,

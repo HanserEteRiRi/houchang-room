@@ -907,5 +907,10 @@ export function createConductor(box, random = Math.random) {
     return remote(plan, list, { messages, auto, signal, fp, mark });
   }
 
-  return { step };
+  // 用户手动重连成功后调用：只清云端故障冷却，语境、语料和调度记录都保留
+  function resetCloud() {
+    state.cloud = { until: 0, code: '', fails: 0 };
+  }
+
+  return { step, resetCloud };
 }

@@ -3,7 +3,7 @@ import {
   $, clamp, clock, createImages, createLayers, h, icon, onHold, pick, shuffle, sleep, within,
 } from './ui-kit.js';
 import { createMembers } from './ui-members.js';
-import { createSettings } from './ui-settings.js';
+import { createSettings } from './ui-settings.js?v=31r1';
 import { createTray, createViewer } from './ui-tray.js';
 import { cleanTuning, createTuning, tuneSummary } from './ui-tuning.js';
 
@@ -12,15 +12,16 @@ const SAVE = 200; // 本机最多保存的消息数
 const TEXT_MAX = 180;
 const STAMP_GAP = 5 * 60 * 1000;
 const STEP_LIMIT = 60 * 1000;
+const HANDOVER_LIMIT = 2000; // 换段时等上一步退出的上限，下游不理会中断也不会卡死
+const CONNECT_LIMIT = 32 * 1000; // 连接探测的外层上限，要容得下 box 内部的多次尝试
 const PACE = { slow: 1.6, normal: 1, fast: 0.55 };
-// 自动聊天的硬上限：轮数和时长先到先停
-const AUTO = {
-  local: { turns: 30, ms: 6 * 60 * 1000 },
-  cloud: { turns: 12, ms: 4 * 60 * 1000 },
-};
+// 自动聊天不限轮数和时长，只控制节奏，避免请求风暴
+const CLOUD_GAP = 4000; // 云端自动请求的最小间隔（按发起时刻计）
+const REST_MIN = 10 * 1000; // 连续冷场后的休息时长：10–22 秒
+const REST_SPREAD = 12 * 1000;
 const REASONS = {
   OFFLINE: 'GPT 不在线',
-  QUOTA: 'GPT 今日额度已用完',
+  QUOTA: 'GPT 账户配额不足',
   AUTH: 'GPT 授权失效',
   BUSY: 'GPT 正忙',
   TIMEOUT: 'GPT 响应超时',
@@ -106,7 +107,7 @@ async function boot() {
     $('gate-retry').hidden = false;
   }, 12000);
   try {
-    const [{ openRoom }, { createConductor }] = await Promise.all([import('./box.js'), import('./conductor.js')]);
+    const [{ openRoom }, { createConductor }] = await Promise.all([import('./box.js?v=31r1'), import('./conductor.js?v=31r1')]);
     modulesReady = true;
     const box = await openRoom();
     await enterRoom(box, createConductor(box));
@@ -163,12 +164,12 @@ async function enterRoom(box, conductor) {
   let nextId = 1;
   let quoted = null;
   let run = null; // 当前这一段对话
-  let auto = null; // 自动聊天剩余额度 { left, until }
+  let auto = false; // 自动聊天开关，只能由用户手动打开
+  let cloudAt = -Infinity; // 上次云端请求的发起时刻，跨对话段共享
   let resume = null; // 切到后台时没聊完的普通回应
   let typing = '';
   let degraded = ''; // GPT 降级原因
   let fails = 0;
-  let remaining = null;
   let stick = true; // 是否贴着底部
   let missed = 0;
   let preview;
@@ -472,17 +473,18 @@ async function enterRoom(box, conductor) {
 
   /* ---------- 状态栏 ---------- */
 
-  const cloudReady = () => cfg.mode === 'cloud' && cfg.consent && !degraded;
-
   function paintStatus() {
     const cloud = cloudReady() && !run?.local;
+    const state = linkState();
     let extra = '';
-    if (typing) extra = typing;
+    if (state === 'connecting') extra = '正在连接 GPT…';
+    else if (typing) extra = typing;
+    else if (state === 'failed') extra = `${reasonText(degraded)}，可重试`;
     else if (auto) extra = '自动聊天中';
-    else if (cfg.mode === 'cloud' && degraded) extra = reasonText(degraded);
+    else if (state === 'ok') extra = '已连接';
     $('status-text').textContent = `AI模拟 · ${cloud ? 'GPT' : '本地'}${extra ? ` · ${extra}` : ''}`;
-    $('status').dataset.state = cfg.mode === 'cloud' && degraded ? 'warn' : run ? 'busy' : 'idle';
-    $('t-auto').setAttribute('aria-pressed', String(Boolean(auto)));
+    $('status').dataset.state = state === 'failed' ? 'warn' : run || state === 'connecting' ? 'busy' : 'idle';
+    $('t-auto').setAttribute('aria-pressed', String(auto));
     $('t-auto').setAttribute('aria-label', auto ? '暂停自动聊天' : '让大家自己聊');
     $('t-auto').title = auto ? '暂停自动聊天' : '让大家自己聊';
     $('auto-icon').setAttribute('href', auto ? '#i-pause' : '#i-play');
@@ -507,20 +509,52 @@ async function enterRoom(box, conductor) {
   }
 
   function stopAll() {
-    auto = null;
+    auto = false;
     stopRun();
   }
 
   const toConductor = (source) => source.map(({ p, x, human, t, sid }) => ({ p, x, human, t, sid }));
+
+  let flying = null; // 尚未落定的 conductor.step，跨对话段共享
+
+  /**
+   * 中断只能让 stepOnce 提前返回，下游那一步可能还在收尾；新的一段要等它退出再请求。
+   * 只在对话循环里等，setMode / retune 不等它，所以下游在一步之内改设置也不会等到自己。
+   */
+  async function handover(signal) {
+    const last = flying;
+    let timer;
+    let relay;
+    try {
+      await Promise.race([
+        last,
+        new Promise((resolve) => {
+          relay = resolve;
+          signal.addEventListener('abort', relay, { once: true });
+          timer = setTimeout(resolve, HANDOVER_LIMIT);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', relay);
+    }
+    signal.throwIfAborted();
+    if (flying === last) flying = null; // 超时仍没退出就放弃它
+  }
 
   /** 跑一步；即使下游不理会中断或一直不返回，这里也会准时收场。 */
   async function stepOnce(args, signal) {
     const ctrl = new AbortController();
     let timer;
     let relay;
+    // 先登记再执行：下游一开跑就可能触发换段
+    const call = Promise.resolve().then(() => conductor.step({ ...args, signal: ctrl.signal }));
+    const release = () => { if (flying === settled) flying = null; };
+    const settled = call.then(release, release);
+    flying = settled;
     try {
       return await Promise.race([
-        conductor.step({ ...args, signal: ctrl.signal }),
+        call,
         new Promise((resolve, reject) => {
           relay = () => { reject(new DOMException('Aborted', 'AbortError')); ctrl.abort(); };
           signal.addEventListener('abort', relay, { once: true });
@@ -536,13 +570,15 @@ async function enterRoom(box, conductor) {
     }
   }
 
+  const restTime = () => REST_MIN + Math.random() * REST_SPREAD;
+
   function noteSource(res, askedCloud) {
-    if (Number.isFinite(res.remaining)) remaining = res.remaining;
     if (!askedCloud) return;
     if (!res.reason) { fails = 0; return; }
     fails += 1;
     if (!FATAL.has(res.reason) && fails < 2) return;
     degraded = res.reason;
+    link = '';
     tip(`${reasonText(degraded)}，已切到本地`, '重试', () => setMode('cloud'));
   }
 
@@ -553,7 +589,7 @@ async function enterRoom(box, conductor) {
   async function startRun({ turns = 1, seed = '', only = 0, local = false, warm = 0 } = {}) {
     stopRun();
     if (!only && !speakers().length) {
-      auto = null;
+      auto = false;
       paintStatus();
       tip('现在没有人能发言', '去选人', () => settings.open('identity'));
       return;
@@ -565,37 +601,55 @@ async function enterRoom(box, conductor) {
     try {
       if (warm) await sleep(warm, signal);
       for (;;) {
-        if (auto) {
-          if (auto.left <= 0) { endAuto('turns'); return; }
-          if (Date.now() >= auto.until) { endAuto('time'); return; }
-        } else if (me.left <= 0) break;
+        if (!auto && me.left <= 0) break;
+        if (flying) {
+          await handover(signal);
+          continue; // 等待期间模式和消息可能变了，重新判断
+        }
 
         const cloud = cloudReady() && !me.local;
+        if (auto && cloud) {
+          // 只补足还差的时间；气泡和停顿已经花掉的不重复等
+          const gap = cloudAt + CLOUD_GAP - performance.now();
+          if (gap > 0) {
+            await sleep(gap, signal);
+            continue; // 等待期间模式可能变了，重新判断
+          }
+        }
         const began = performance.now();
-        if (cloud) setTyping('正在回复');
+        if (cloud) {
+          cloudAt = began;
+          setTyping('正在回复');
+        }
         const res = await stepOnce({
           messages: toConductor(messages),
           self: cfg.self,
           enabled: me.only ? [me.only] : speakers(),
           seed: me.seed,
-          auto: Boolean(auto),
+          auto,
           cloud,
           tuning: cfg.tuning,
         }, signal);
         if (signal.aborted) return;
-        if (auto) auto.left -= 1;
         me.left -= 1;
         noteSource(res, cloud);
 
         if (!res.p || !res.lines?.length) {
           setTyping('');
           me.quiet += 1;
-          if (me.quiet >= (auto ? 3 : 2)) {
-            if (auto) endAuto('quiet');
-            break;
+          if (!auto) {
+            if (me.quiet >= 2) break;
+            me.left = Math.max(me.left, 1);
+            await sleep(500, signal);
+          } else if (me.quiet < 3) {
+            await sleep(2500, signal);
+          } else {
+            // 连续冷场：安静歇一会儿，再换个话题或原样再试，不关自动
+            me.quiet = 0;
+            me.only = 0;
+            me.seed = data.seeds.length && Math.random() < 0.7 ? pick(data.seeds) : '';
+            await sleep(restTime(), signal);
           }
-          if (!auto) me.left = Math.max(me.left, 1);
-          await sleep(auto ? 2500 : 500, signal);
           continue;
         }
         me.quiet = 0;
@@ -609,7 +663,8 @@ async function enterRoom(box, conductor) {
     } catch (error) {
       if (signal.aborted) return;
       console.error(error);
-      if (auto) endAuto('error');
+      // 自动模式下出错也只是歇一会儿再接上；startRun 会先收掉当前这段
+      if (auto) startRun({ warm: restTime(), local });
       else tip('刚才没接上话', '再试一次', () => startRun({ turns: 2 }));
     } finally {
       if (run === me) {
@@ -641,16 +696,10 @@ async function enterRoom(box, conductor) {
     else stopRun();
   }
 
-  function endAuto(why) {
-    const text = {
-      turns: '这轮聊得差不多了，自动聊天已停',
-      time: '时间到，自动聊天已停',
-      quiet: '大家暂时没话说了',
-      hidden: '你离开后，自动聊天已停',
-      error: '出了点小状况，自动聊天已停',
-    }[why];
+  /** 页面被隐藏时停下，回来后由用户决定是否继续。 */
+  function pauseAway() {
     stopAll();
-    tip(text, '继续', () => setAuto(true));
+    tip('你离开后，自动聊天已停', '继续', () => setAuto(true));
   }
 
   function setAuto(on) {
@@ -660,67 +709,105 @@ async function enterRoom(box, conductor) {
       return;
     }
     if (!speakers().length) { startRun(); return; } // 由 startRun 提示去选人
-    const limit = AUTO[cloudReady() ? 'cloud' : 'local'];
-    auto = { left: limit.turns, until: Date.now() + limit.ms };
-    toast(cloudReady() ? `大家自己聊，GPT 最多 ${limit.turns} 轮` : '大家自己聊起来了');
+    auto = true;
+    toast(cloudReady() ? '大家自己聊，GPT 按实际用量计费' : '大家自己聊起来了');
     startRun();
   }
 
   const replyTurns = () => pick(cloudReady() ? [1, 1, 2, 2, 3] : [1, 2, 2, 3, 3, 4]);
 
-  let modeTicket = 0;
+  /* 连接状态：cfg.mode 是偏好，只有探测成功（link 为 ok）才算真的在用 GPT */
+  let link = ''; // '' | 'asking'（等用户同意） | 'connecting' | 'ok'
+  let modeTicket = 0; // 每次改选加一，过期的异步回调据此作废
+  let probing = null; // 进行中的探测；取消后再点也复用它，不会并发
+
+  const cloudReady = () => cfg.mode === 'cloud' && cfg.consent && link === 'ok' && !degraded;
+  const shownMode = () => (cloudReady() ? 'cloud' : 'local');
+
+  /** 给界面用的状态：'' | 'connecting' | 'ok' | 'failed' */
+  function linkState() {
+    if (link === 'connecting') return link;
+    if (degraded) return 'failed';
+    return cloudReady() ? 'ok' : '';
+  }
+
+  /** 只查询在线状态，不产生付费调用。 */
+  function probe() {
+    probing ??= within(Promise.resolve().then(() => box.online()), CONNECT_LIMIT)
+      .then(Boolean, () => false)
+      .finally(() => { probing = null; });
+    return probing;
+  }
+
+  /** 返回是否连上；期间用户改了选择则返回 null，且不动任何状态。 */
+  async function connect(ticket) {
+    link = 'connecting';
+    degraded = '';
+    paintStatus();
+    const ok = await probe();
+    if (ticket !== modeTicket) return null;
+    link = ok ? 'ok' : '';
+    degraded = ok ? '' : 'OFFLINE';
+    return ok;
+  }
+
   async function setMode(mode) {
-    modeTicket += 1;
-    const ticket = modeTicket;
     if (mode === 'local') {
+      modeTicket += 1;
       const changed = cfg.mode !== 'local';
+      const wasCloud = cloudReady();
+      if (link === 'connecting') toast('已取消连接，继续用本地');
+      link = '';
       cfg.mode = 'local';
       degraded = '';
       fails = 0;
-      if (changed) { retune(); persist(); }
+      if (wasCloud) retune();
+      if (changed) persist();
       paintStatus();
       return;
     }
-    if (cloudReady()) return;
+    if (cloudReady() || link === 'asking' || link === 'connecting') return;
+    modeTicket += 1;
+    const ticket = modeTicket;
     if (!cfg.consent) {
+      link = 'asking';
       const agreed = await ask({
         title: '改用 GPT 回复？',
-        text: `最近 12 条模拟文字会发给 GPT，额度由大家按天共用。自动聊天每次最多 ${AUTO.cloud.turns} 轮，随时可切回本地。`,
+        text: '每次最多发送最近 12 条模拟文字。使用群主的 API，按实际用量计费。自动聊天不限轮数，离开页面会暂停。',
         yes: '同意并使用',
         no: '继续用本地',
       });
-      if (!agreed || ticket !== modeTicket) { settings.sync(); return; }
+      if (ticket !== modeTicket) return;
+      if (!agreed) { link = ''; paintStatus(); return; }
       cfg.consent = true;
     }
     toast('正在连接 GPT…');
-    const ok = await within(box.online(), 8000).catch(() => false);
-    if (ticket !== modeTicket) return;
-    if (!ok) {
-      toast('GPT 暂时连不上，先用本地');
-      persist();
-      settings.sync();
-      return;
-    }
-    cfg.mode = 'cloud';
-    degraded = '';
-    fails = 0;
-    if (auto) {
-      auto.left = Math.min(auto.left, AUTO.cloud.turns);
-      auto.until = Math.min(auto.until, Date.now() + AUTO.cloud.ms);
-    }
-    toast('已切到 GPT');
+    const ok = await connect(ticket);
+    if (ok === null) return;
+    if (ok) {
+      cfg.mode = 'cloud';
+      fails = 0;
+      conductor.resetCloud(); // 手动探测成功，旧的故障冷却作废
+      toast('已连上 GPT');
+    } else toast('GPT 暂时连不上，先用本地');
     persist();
     paintStatus();
   }
 
-  function modeNote() {
-    if (cfg.mode !== 'cloud') return '在这台设备上生成，不用额度';
-    if (degraded) return `${reasonText(degraded)}，暂用本地；再点 GPT 可重试`;
-    if (remaining != null) return `今日共用额度还剩 ${remaining} 次`;
-    return '最近 12 条模拟文字会发给 GPT，额度按天共用';
+  /** 进门时恢复上次的 GPT 偏好：先显示连接中，连上了才算数。 */
+  async function rejoinCloud() {
+    if (await connect(modeTicket) !== null) paintStatus();
   }
 
-  /* ---------- 开场：固定走本地，不花额度 ---------- */
+  function modeNote() {
+    const state = linkState();
+    if (state === 'connecting') return '正在连接 GPT，最多等半分钟。点「本地」可取消。';
+    if (state === 'failed') return `${reasonText(degraded)}，暂用本地。点「重试 GPT」再试一次。`;
+    if (state === 'ok') return '已连上 GPT。每次最多发送最近 12 条模拟文字。使用群主的 API，按实际用量计费';
+    return '在这台设备上生成，不产生费用';
+  }
+
+  /* ---------- 开场：固定走本地，不产生费用 ---------- */
 
   async function openingScript() {
     const scene = pickScene(data.openings, speakers());
@@ -1059,7 +1146,7 @@ async function enterRoom(box, conductor) {
     viewSticker: (id) => viewer.open(id),
   };
   const ctx = {
-    data, cfg, images, layers, actions, person, avatar, badge, isRole, modeNote, autoOn: () => Boolean(auto),
+    data, cfg, images, layers, actions, person, avatar, badge, isRole, modeNote, shownMode, linkState, autoOn: () => auto,
   };
   const settings = createSettings(ctx);
   const members = createMembers(ctx);
@@ -1123,7 +1210,7 @@ async function enterRoom(box, conductor) {
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-      if (auto) endAuto('hidden');
+      if (auto) pauseAway();
       else if (run) {
         const { left, seed, only, local } = run;
         stopRun();
@@ -1153,12 +1240,5 @@ async function enterRoom(box, conductor) {
   useMessages(script);
   paintStatus();
   if (!past.length && script.length) persist();
-  if (cfg.mode === 'cloud') {
-    // 只查询在线状态，不产生调用
-    within(box.online(), 8000).catch(() => false).then((ok) => {
-      if (ok || cfg.mode !== 'cloud' || degraded) return;
-      degraded = 'OFFLINE';
-      paintStatus();
-    });
-  }
+  if (cfg.mode === 'cloud') rejoinCloud();
 }

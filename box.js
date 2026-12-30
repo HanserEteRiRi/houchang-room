@@ -21,7 +21,7 @@ const TUNES = new Set(['long', 'ask', 'advice', 'sure', 'eager', 'more', 'emoji'
 const MEMORY_LIMIT = 1_500_000;
 const LIMITS = Object.freeze({
   resourceMs: 30_000,
-  statusMs: 6_000,
+  statusMs: 13_000, // 单次状态探测；online() 最多探测两次
   generateMs: 45_000,
   routeTtlMs: 30_000,
 });
@@ -164,11 +164,14 @@ function cleanTurn(body) {
   };
 }
 
+/** 剩余额度：null 表示不限，否则须为非负整数；省略字段视为非法 */
+const isRemaining = (value) => value === null || (Number.isInteger(value) && value >= 0);
+
 function cleanReply(reply) {
   const { say, remaining } = reply ?? {};
   if (!Array.isArray(say) || say.length > 8
     || !say.every((line) => typeof line === 'string' && line.length <= 1000)
-    || !Number.isInteger(remaining) || remaining < 0) throw boxError('UPSTREAM');
+    || !isRemaining(remaining)) throw boxError('UPSTREAM');
   return { say: say.filter((line) => line.trim()), remaining };
 }
 
@@ -352,17 +355,20 @@ export async function openRoom(env = {}) {
     return routeLoading;
   }
 
-  /** true/false 为后端明确答复，null 表示没有联通 */
+  /**
+   * 探测一次状态。true/false 为后端明确答复；
+   * 'refused' 表示收到了无法采用的响应，'unreachable' 表示网络故障或超时。
+   */
   async function probe({ url, token }) {
     try {
       return await bounded(limits.statusMs, null, async (signal) => {
         const response = await doFetch(`${url}/v1/status`, apiOptions('GET', token, signal));
-        if (!response.ok) return null;
+        if (!response.ok) return 'refused';
         const status = await response.json();
-        return status?.ok === true && Number.isInteger(status.remaining) && status.remaining > 0;
+        return status?.ok === true && isRemaining(status.remaining) && status.remaining !== 0;
       });
-    } catch {
-      return null;
+    } catch (error) {
+      return error instanceof SyntaxError ? 'refused' : 'unreachable';
     }
   }
 
@@ -371,10 +377,13 @@ export async function openRoom(env = {}) {
       const current = await loadRoute();
       if (!current?.url) return false;
       const answer = await probe(current);
-      if (answer !== null) return answer;
-      // 状态查询不计费：隧道或令牌已更换时可以再查一次
+      if (typeof answer === 'boolean') return answer;
+      // 状态查询不计费，最多再查一次：隧道或令牌已更换时查新路由；
+      // 路由未变时，仅网络故障或超时才重查同一地址
       const next = await loadRoute(true);
-      if (!next?.url || (next.url === current.url && next.token === current.token)) return false;
+      if (!next?.url) return false;
+      const unchanged = next.url === current.url && next.token === current.token;
+      if (unchanged && answer !== 'unreachable') return false;
       return (await probe(next)) === true;
     } catch {
       return false;
