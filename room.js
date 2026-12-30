@@ -3,7 +3,7 @@ import {
   $, clamp, clock, createImages, createLayers, h, icon, onHold, pick, shuffle, sleep, within,
 } from './ui-kit.js';
 import { createMembers } from './ui-members.js';
-import { createSettings } from './ui-settings.js?v=31r1';
+import { createSettings } from './ui-settings.js?v=31r2';
 import { createTray, createViewer } from './ui-tray.js';
 import { cleanTuning, createTuning, tuneSummary } from './ui-tuning.js';
 
@@ -107,7 +107,7 @@ async function boot() {
     $('gate-retry').hidden = false;
   }, 12000);
   try {
-    const [{ openRoom }, { createConductor }] = await Promise.all([import('./box.js?v=31r1'), import('./conductor.js?v=31r1')]);
+    const [{ openRoom }, { createConductor }] = await Promise.all([import('./box.js?v=31r2'), import('./conductor.js?v=31r2')]);
     modulesReady = true;
     const box = await openRoom();
     await enterRoom(box, createConductor(box));

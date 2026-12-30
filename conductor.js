@@ -87,6 +87,35 @@ const RULES = [
   ['问', /[?？]|[吗么呢][~。！!]*$|(?<!不)怎么(?!都|也)|为什么|为啥|谁(?!都|也|让)|哪(?!怕|都)|(?<!没)什么(?!都|也|的)|咋/],
 ];
 
+// ───── 不带问号的口语短问 ─────
+// 下面几条规则与 host/meter.py 保持一致，改动时两边一起改。
+const ASKED = '(?:啥时候?|什么时候|几时|哪天|几点钟?|几号|几月几[号日]|第几[名位]|几位|几个人|多少(?:人|位))';
+const STOP = '\\s，。,.!！?？';
+// 带着疑问词、其实是在陈述的说法，判问前先挖掉
+const STATED = new RegExp([
+  '(?:好|这|那|头|近|过|没|十|百|某|另|(?<![之以然今])[前后])几[位个号天点次场张人]',
+  '(?:就|才|只|只有|也就)(?:来了|有|剩下?)?几[位个]|才几[点号]|没有?多少',
+  '都(?:几点|啥时候|什么时候)了',
+  `${ASKED}[^${STOP}都也吗]{0,4}(?:都|也)(?:行|可以|好|成|没|不|能|得|随便|有空|ok)`,
+  `(?:(?:不知道|不清楚|不确定|不晓得|没说|没定|忘了|记不[得清住]|鬼知道|随便|无论|不管)[^${STOP}]{0,4}?`
+    + `|等到?(?=啥时|什么时候|哪天))${ASKED}(?![^${STOP}]*来着)[^${STOP}吗]*`,
+  `${ASKED}[^${STOP}]{0,4}再(?:说|约|看|定)`,
+].join('|'), 'g');
+// 疑问词落在分句末尾（可带一个常见动词和语气词），不带问号也算在问
+const SPOKEN = new RegExp(`${ASKED}(?:能|可以|会|要)?(?:开(?:票|场|演|始|赛|门|打|抢|售|放)?|结束|出(?:结果|来|发|票)?|到|来|去|回来?|走`
+  + '|放(?:票|假)|发(?:售|货|布)|比赛|打|演|播|上(?:线|映|场)|见|有空|集合|截止|参加)?(?:的|来着)?[啊呀呢哇了嘛哦诶欸]*'
+  + '(?=$|[\\s，。,.!！~～…;；、])');
+const MARKED = /[?？]|吗|呢\s*$/;
+const HAS_ASKED = new RegExp(ASKED);
+const withoutStated = (text) => text.replace(STATED, ' ');
+// 打听时间、数目或名次等信息时，只用有根据的回答
+function asksFact(text) {
+  const plain = withoutStated(text);
+  return SPOKEN.test(plain) || (MARKED.test(plain) && HAS_ASKED.test(plain));
+}
+// 本地没有事实来源，只能老实说不清楚或轻声追问
+const UNSURE = ['这个我还不确定', '我也没看到准信', '不清楚欸，有人知道吗', '我这边没有确切消息', '等个知道的说一下吧'];
+
 // 通用接话：角色没有对应语料时才用。语气中性，保证答得上问题
 const BASIC = {
   约演出: ['想去，哪天呀', '是谁的演出呀', '我可以，几点开场', '算我一个，票好买吗', '有点心动，在哪边演呀', '这次去不了，你们看完回来讲讲'],
@@ -170,7 +199,9 @@ function clip(text, max) {
 }
 
 function classify(text) {
-  const found = RULES.filter(([, re]) => re.test(text)).map(([name]) => name);
+  const plain = withoutStated(text);
+  const found = RULES.filter(([name, re]) => re.test(name === '问' ? plain : text)).map(([name]) => name);
+  if (!found.includes('问') && SPOKEN.test(plain)) found.push('问');
   return found.length ? found : ['泛'];
 }
 
@@ -400,9 +431,14 @@ export function createConductor(box, random = Math.random) {
       }
     }
 
+    // 眼前这句在打听时间或人数时，只当提问处理，不让早先的话题抢走
+    const fact = Boolean(anchor?.human) && asksFact(entries[entries.length - 1].text)
+      && !cats.some((c) => INVITES.includes(c));
+    if (fact) cats = ['问'];
+
     const raw = cluster.map((m) => m.x).join(' ');
     return {
-      anchor, cluster, cats, text, followP, from,
+      anchor, cluster, cats, text, followP, from, fact,
       responders: new Set(after.map((m) => m.p)),
       botLines: after.length,
       serious: SERIOUS.test(raw) || cats[0] === '难过' || cats[0] === '生病',
@@ -532,16 +568,18 @@ export function createConductor(box, random = Math.random) {
       || topicPlan(list, candidates, pickSeed(list, cats), now);
     if (!candidates.length) return null;
     if (state.quiet.fp !== fp) state.quiet = { fp, n: 0 };
-    if (seed && !(auto && state.usedSeeds.has(seed))) return topicPlan(list, candidates, seed, now);
-
     const last = list[list.length - 1];
+    // 自动模式下，用户刚问出口的时间、人数问题排在开场话题前面
+    const questioned = auto && last?.human && asksFact(strip(last.x));
+    if (seed && !questioned && !(auto && state.usedSeeds.has(seed))) return topicPlan(list, candidates, seed, now);
+
     if (!last) return newTopic([]);
 
     const info = analyze(list);
     const { anchor, cats, responders } = info;
     const marks = anchor?.human ? mentionsOf(anchor) : { strong: new Set(), weak: new Set(), all: false };
     const hint = { text: info.text, cats, followP: info.followP, weak: marks.weak, prevP: anchor?.p ?? last.p };
-    const base = { cats, text: info.text, serious: info.serious || info.crisisRecent, seed: '', kind: 'reply' };
+    const base = { cats, text: info.text, fact: info.fact, serious: info.serious || info.crisisRecent, seed: '', kind: 'reply' };
 
     if (info.crisisNow && !responders.size) {
       const named = candidates.filter((p) => marks.strong.has(p));
@@ -556,6 +594,7 @@ export function createConductor(box, random = Math.random) {
       const goal = sampleGoal(mention.pid, 'reply');
       return {
         ...base, pid: mention.pid, cats: own.cats, text: own.text, pending: true, mention: mention.key,
+        fact: inCluster ? info.fact : mention.message.human && asksFact(own.text),
         serious: base.serious || SERIOUS.test(mention.message.x),
         goal: base.serious ? Math.min(goal, 2) : goal,
       };
@@ -687,6 +726,12 @@ export function createConductor(box, random = Math.random) {
     const slots = extractSlots(plan.text, plan.cats);
     const blocked = new Set(list.slice(-40).map((m) => norm(m.x)));
     const heard = list.slice(-12).filter((m) => m.human).map((m) => norm(m.x)).filter((t) => t.length >= 4);
+    // 时间、人数问题不用角色闲聊语料，免得答非所问或瞎猜数字；别人应过了就不再接
+    if (plan.fact) {
+      const fresh = plan.pending || plan.mention ? UNSURE.filter((line) => !blocked.has(norm(line))).map((line) => [line]) : [];
+      const options = fresh.length ? suit(pid, fresh) : [];
+      return options.length ? options[Math.floor(random() * options.length)] : [];
+    }
     // 严肃时不按偏好筛掉关心的话
     const take = (cat, fit) => pickOption(pid, cat, slots, blocked, { heard, styled: !serious, fit });
     let parts = [];
