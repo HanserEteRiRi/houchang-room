@@ -404,3 +404,6 @@ button.cell:active { background: #f6f7f8; }
 @media (forced-colors: active) {
   .bubble, .card, .segment [aria-pressed="true"], .tune-list [aria-pressed="true"] { border: 1px solid; }
 }
+
+.menu-panel[data-source] { flex-wrap: wrap; max-width: calc(100% - 16px); width: max-content; }
+.menu-panel[data-source]::before { content: attr(data-source); flex: 0 0 100%; padding: 6px 7px; text-align: center; font-size: 12px; color: #e7ebf1; border-bottom: 1px solid #ffffff30; }

@@ -18,6 +18,7 @@ const CODES = new Set(['OFFLINE', 'QUOTA', 'BUSY', 'AUTH', 'INVALID', 'TIMEOUT',
 const KINDS = new Set(['open', 'reply', 'seed']);
 // 口吻反馈的固定代号，与 ui-tuning.js 和网关一致；这里是外发前的最后一道关
 const TUNES = new Set(['long', 'ask', 'advice', 'sure', 'eager', 'more', 'emoji']);
+const QUOTE_MAX = 80; // 被引文字的码点上限，与 conductor.js 一致
 const MEMORY_LIMIT = 1_500_000;
 const LIMITS = Object.freeze({
   resourceMs: 30_000,
@@ -139,8 +140,15 @@ function abortable(promise, signal) {
   });
 }
 
-/** 按协议校验请求，只挑选约定字段，避免多余信息外发 */
-function cleanTurn(body) {
+/** 用户附带的引用：只留被引的人和文字；不是真人消息、对不上人或空白时返回 null */
+function cleanQuote({ q, human }, pids) {
+  if (!human || !(q?.p === 0 || pids.has(q?.p)) || typeof q.x !== 'string') return null;
+  const x = [...q.x.trim()].slice(0, QUOTE_MAX).join('');
+  return x ? { p: q.p, x } : null;
+}
+
+/** 按协议校验请求，只挑选约定字段，避免多余信息外发；pids 是房间里已有的角色 */
+function cleanTurn(body, pids) {
   const { pid, goal, kind, seed = '', history = [], tune = [] } = body ?? {};
   const isText = (value, max) => typeof value === 'string' && [...value].length <= max;
   if (!Number.isInteger(pid) || pid < 1
@@ -158,7 +166,8 @@ function cleanTurn(body) {
       if (!Number.isInteger(item?.p) || item.p < 0 || !isText(item.x, 180) || typeof item.human !== 'boolean') {
         throw boxError('INVALID');
       }
-      return { p: item.p, x: item.x, human: item.human };
+      const q = cleanQuote(item, pids);
+      return { p: item.p, x: item.x, human: item.human, ...(q ? { q } : {}) }; // 没有引用就不带这个字段
     }),
     ...(tune.length ? { tune: [...tune] } : {}), // 没有偏好就不带这个字段
   };
@@ -323,6 +332,7 @@ export async function openRoom(env = {}) {
   }, false);
 
   // ---------- 云接口 ----------
+  const pids = new Set((Array.isArray(data.roles) ? data.roles : []).map((role) => role?.pid).filter(Number.isInteger));
   let route = null;
   let routeAt = -Infinity;
   let routeLoading = null;
@@ -416,7 +426,7 @@ export async function openRoom(env = {}) {
   }
 
   async function generate(body, signal) {
-    const payload = JSON.stringify(cleanTurn(body));
+    const payload = JSON.stringify(cleanTurn(body, pids));
     if (signal?.aborted) throw abortError();
     if (generating) throw boxError('BUSY');
     generating = true;

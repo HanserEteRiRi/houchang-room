@@ -1,5 +1,5 @@
-// 群聊调度器 + 离线对话引擎。
-// 每次 step 最多让一位角色说 0~5 条；云端模式每步至多请求一次，失败就地降级，不换人、不重试。
+// 群聊调度器。文字只由 GPT 生成。
+// 每次 step 最多让一位角色说 0~5 条；云端模式每步至多请求一次，失败时不发言，不换人、不重试。
 // tuning 是使用者对个别角色的口吻偏好：只影响选人、条数和挑哪句，从不改写或截断句子。
 import { cleanTunes } from './ui-tuning.js';
 
@@ -24,7 +24,6 @@ const SHOW_INVITE = new RegExp('^(?!.*(?:什么|哪|多少|怎么|了吗|[看听
   + `|(?:${SHOW})[^。！!?？]{0,8}(?:有人(?:一起|约|去)|约吗|约不约|一起(?:去)?(?:吗|吧|不)))`, 'i');
 
 // 话题识别表：顺序即优先级，一句话可命中多类。
-// 名字同时是角色语料 lines 的 key；没有对应语料时看 BASIC，再没有才走兜底。
 const RULES = [
   ['真人', /(你们?|群里(的)?(人)?|大家|在座)(到底|究竟|真的|都)?(是不是|是|算是)(个)?(真人|活人|机器人|ai|人工智能|bot|程序)(?![画做写生])|^(是)?(真人|活人|机器人|ai|bot)(吗|么|嘛)[?？]*$|是不是(真人|活人|机器人|ai)(?![画做写生])/i],
   ['纠正', /(记|说|搞|看|打|写)错了|纠正一下|更正一下|订正|不是[^，。,]{1,10}[，,]\s*(而)?是/],
@@ -113,25 +112,6 @@ function asksFact(text) {
   const plain = withoutStated(text);
   return SPOKEN.test(plain) || (MARKED.test(plain) && HAS_ASKED.test(plain));
 }
-// 本地没有事实来源，只能老实说不清楚或轻声追问
-const UNSURE = ['这个我还不确定', '我也没看到准信', '不清楚欸，有人知道吗', '我这边没有确切消息', '等个知道的说一下吧'];
-
-// 通用接话：角色没有对应语料时才用。语气中性，保证答得上问题
-const BASIC = {
-  约演出: ['想去，哪天呀', '是谁的演出呀', '我可以，几点开场', '算我一个，票好买吗', '有点心动，在哪边演呀', '这次去不了，你们看完回来讲讲'],
-  约饭: ['{food}可以，约几点', '可以啊，约几点', '算我一个', '在哪边吃呀', '今天不太行，改天叫我'],
-  约玩: ['可以啊，几点', '算我一个', '好啊，哪天', '还差几个人呀', '我看看那天有没有空', '这次来不了，下次叫我'],
-  吃什么: ['想吃点热乎的', '盖饭吧，快', '我也在纠结这个', '选最近的那家，省得想'],
-  偷吃: ['不是我，我刚进来', '先看看谁最安静', '我作证，我什么都没看见', '节哀，再买一份吧'],
-  故障: ['先重新连一下试试', '重启过了吗', '换个设备试试，看是哪边的问题', '是突然这样的吗'],
-  问: ['这个我还真不清楚', '我也想知道', '不太确定，等个懂的'],
-};
-// 角色自己的闲聊句里，整句是“表态但不挑”的，也能答这类问题；比中性兜底更像本人
-const EITHER = /^(我)?(觉得)?(都(行|可以|好|成|喜欢|ok)|随便|哪个都(行|可以|好)|看(你|你们|心情|情况)|(好|有点)?(难选|纠结))(啊|呀|吧|啦|哦|呢)?[~～。！!…]*$/i;
-const COMPATIBLE = { 二选一: EITHER, 要不要: EITHER };
-// 实测怎么接都不通顺的生造词，语料里有也不说
-const ODD = /^超约/;
-
 const WEAK = new Set(['泛', '问', '笑', '离谱', '图']);
 // 一次性的反应类话题：不会延续成“当前话题”
 const MOMENT = new Set(['应声', '真人', '纠正', '拆台', '晚安', '告辞', '作罢', '谢', '早', '笑', '离谱', '二选一', '要不要', '数目', '问', '泛', '开场', '图']);
@@ -140,10 +120,6 @@ const CAP = { 真人: 1, 纠正: 1, 应声: 1, 谢: 1, 作罢: 2, 告辞: 2, 难
 const FESTIVE = new Set(['生日', '中票', '早', '晚安']);
 const INVITES = ['约演出', '约饭', '约玩'];
 const EAGER = new Set(['问', '求助', '二选一', '要不要', '数目', '应声', '纠正', '生日', '故障', ...INVITES]);
-// 在等一个答复：接不上就说不清楚，不能拿闲话搪塞
-const ASKING = new Set(['问', '求助', '二选一', '要不要', '数目', '求歌', '吃什么', '偷吃', ...INVITES]);
-// 一次只表一个态，避免同一个人前一句答应、后一句推辞
-const ONCE = new Set(['应声', '纠正', '故障', ...ASKING]);
 // 相近话题，用于缓慢转场
 const NEARBY = [
   ['吃什么', '约饭', '饿', '吃到', '吃', '偷吃', '天气'],
@@ -161,14 +137,6 @@ const STICKER_HINT = {
   谢: /谢/, 生日: /生日|蛋糕|庆/, 应声: /点头|收到|在/,
 };
 
-// 口吻偏好要避开的说法；没有别的可选时仍会照常使用
-const DISLIKE = {
-  ask: /[?？]|[吗呢][~～。！!]*$/,
-  advice: /建议|推荐|应该|最好|不如|记得|试试|别忘了|要不你|你(可以|得|先|就)/,
-  sure: /肯定|绝对|必须|一定|当然|百分百|毫无疑问|永远|从来|根本|稳了|[!！]{2,}/,
-  emoji: /\p{Extended_Pictographic}|\[[^[\]]{1,6}\]/u,
-};
-
 const CRISIS = /不想活|想去死|自杀(?!式)|轻生|结束(自己的)?生命|活不下去|活着(真)?没(什么)?意思|自残|伤害自己/;
 const SERIOUS = /去世|过世|离世|葬礼|重病|(?<![懒尬男症])癌|住院|车祸|地震|失业|被裁|分手|离婚|抑郁|霸凌|被打|被骗/;
 const RUMOR = /听说|新闻|官宣|爆料|真的假的/;
@@ -176,17 +144,30 @@ const FOLLOW = /^(那|所以|然后|为什么|为啥|怎么说|具体|还有|比
 // 自己没有新话题、明显接着上一条说的短句，才沿用正在聊的话题
 const TIED = /^(那|所以|然后|为什么|为啥|怎么说|具体|还有|比如|真的|我也|也想|带我|算我|加我|同去|走起|好啊|行啊|可以)|呢[?？]?$/;
 const WHY = /^(为什么|为啥|怎么说|具体)/;
-const FOOD = /火锅|烧烤|拉面|寿司|奶茶|咖啡|蛋糕|麻辣烫|炸鸡|披萨|汉堡|米线|螺蛳粉|饺子|包子|面条|盖饭|咖喱|烤肉|串串|小龙虾|冰淇淋|布丁|夜宵|沙拉|馄饨|煎饼|泡面|便当/;
-// “不想吃火锅”“火锅吃腻了”里的火锅不能拿来接话；“要不要”“不如”不算否定
-const NO_FOOD = new RegExp(`((?<![要能想是去吃])不(?!如|妨)|别|戒|讨厌|除了)[^，。！!?？]{0,3}(${FOOD.source})|(${FOOD.source})[^，。！!?？]{0,2}(吃腻|不好吃|难吃)`);
+// ───── 追问与要求解释 ─────
+// 整句都在催对方把话说明白，本身没有新内容。先去掉空白和标点再比对
+const NUDGE = new RegExp('^(?:(?:那|所以|喂|诶|欸|哎|不是|倒是|你|快|再|给我|能不能|能|可以|麻烦|请|到底|先|就)*(?:' + [
+  '(?:说|讲)(?:说|讲|话|句话|下去|清楚|明白|完|具体|详细)?(?:一?点|一?些)?',
+  '解释(?:解释|清楚)?', '(?:展开|详细|具体|仔细)(?:说说|讲讲|聊聊|说|讲|一?点)?', '细说',
+  '我?(?:还是|完全|真的?|有点|也|又)*(?:没|不)(?:太|大|怎么|看|听|搞|弄)*(?:懂|明白|理解)了?',
+  '(?:这话|这句|这|那)?是?(?:什么|啥|几个)意思', '所以', '然后', '后来', '(?:接着|继续)(?:说|讲)?',
+  '为什么', '为啥', '怎么说', '比如说?', '举个例子', '怎么(?:又|还)?不(?:说话|吭声|回)(?:了|我)?', '不说话',
+  '回(?:我|话|答|复)我?', '理我', '别装死',
+].join('|') + ')(?:一下|下|呢|啊|呀|嘛|吗|吧|呗|啦|哦|喂|你|哈|好吗|行吗|谢谢)*){1,3}$');
+const NUDGE_MAX = 16;
+const HUH = /^(?:啥|什么|嗯+|啊+|哈|蛤|诶|哦)?[\s\p{P}~～]*[?？][\s\p{P}~～]*$/u;
+// 单独看是在问有没有人，跟在点名后面才算催
+const PING = /^(?:在吗|在不在|在不|在么|人呢)(?:啊|呀)?$/;
+// 句子里明确要求解释，允许带上别的内容
+const CLARIFY = /(?<!没)(?:什么|啥|几个|哪个)意思|(?<!不用|别)解释|[没不](?:太|大|怎么)?(?:看|听|搞|弄)?(?:懂(?!事)|明白|理解)|展开(?:说|讲|聊)|细说|(?:说|讲)得?(?:清楚|明白|具体|详细)|(?:详细|具体)(?:说|讲|点)|指的?是?(?:什么|啥|谁|哪)|怎么回事/;
+const QUOTE_MAX = 80; // 被引文字的码点上限，与 box.js 一致
 
-const CRISIS_LINES = [
-  '看到你这么说，我很担心你。',
-  '如果现在有伤害自己的念头，请马上联系身边信任的人，或拨打当地急救电话、心理援助热线，别一个人扛着。',
-];
-const HONEST_LINE = '我是这个虚构群聊里的 AI 角色，不是真人。';
-const DISCLOSES = /(是|只是|算是)[^，。不]{0,8}(ai|虚构|机器人|程序|模拟|角色|bot)|不是(真人|活人)|虚构/i;
-const DENIES = /不是(ai|机器|程序|bot|虚构)/i;
+function isNudge(text) {
+  if (HUH.test(text) || /^(?:啥|什么|说啥|你说啥|你说什么)[啊呀]?$/u.test(text.trim())) return true;
+  const bare = text.replace(/[\s\p{P}~～]/gu, '');
+  return bare.length <= NUDGE_MAX && NUDGE.test(bare);
+}
+const isPing = (text) => PING.test(text.replace(/[\s\p{P}~～]/gu, ''));
 
 // ───── 纯函数工具 ─────
 
@@ -211,27 +192,6 @@ function silent(reason = '', remaining) {
   return out;
 }
 
-// 只从语境里明确出现的短词取占位内容
-function extractSlots(text, cats) {
-  const slots = {};
-  const food = NO_FOOD.test(text) ? null : text.match(FOOD);
-  if (food) slots.food = food[0];
-  const song = text.match(/《([^《》]{1,16})》/);
-  if (song) slots.song = song[1];
-  // “第三首”“周三场”是序数，不是数量
-  const num = text.match(/(?<![第周期月\d.:：两二三四五六七八九十])(\d{1,4}|[两二三四五六七八九十]{1,3})(?=个|张|首|场|次|点|天|人|块|抽|连)/);
-  if (num) slots.num = num[1];
-  const pair = cats.includes('二选一') && text.match(/([^\s，,。！!?？、；;:：]{1,12})还是([^\s，,。！!?？、；;:：呢啊呀]{1,8})/);
-  if (pair) {
-    const x = pair[1].replace(/^.*(?:吃|喝|选|听|看|买|去|玩|要|是|用)/, '');
-    const y = pair[2].replace(/^(?:吃|喝|选|听|看|买|去|玩|要|是|用)/, '');
-    // 切在词中间会剩下“的歌”这类残片，宁可不填
-    const whole = (s) => s && s.length <= 6 && !/^[的了过着得地]/.test(s);
-    if (whole(x) && whole(y)) Object.assign(slots, { x, y });
-  }
-  return slots;
-}
-
 // 同一批人类发言合并成主次话题：以最新一句为主，短促的附和不抢走前面的话头
 function mergeCats(entries) {
   const latest = entries[entries.length - 1];
@@ -247,13 +207,6 @@ function mergeCats(entries) {
 }
 
 const related = (a, b) => NEARBY.some((group) => group.includes(a) && group.includes(b));
-
-// 场景的主题：开头那句点到的，或至少两句都提到的
-function themeOf(bubbles) {
-  const hits = bubbles.map((b) => classify(b.x).filter((c) => !MOMENT.has(c)));
-  const theme = [...new Set(hits.flat())].filter((c) => hits[0].includes(c) || hits.filter((h) => h.includes(c)).length > 1);
-  return theme.length ? theme : ['泛'];
-}
 
 function bounded(collection, max = 200) {
   while (collection.size > max) collection.delete(collection.keys().next().value);
@@ -298,16 +251,6 @@ export function createConductor(box, random = Math.random) {
   const seeds = (data.seeds ?? []).filter((s) => typeof s === 'string' && s.trim()).map((s) => clip(s.trim(), 140));
   const seedNorms = new Set(seeds.map(norm));
 
-  // 预写短场景：只在离线自动聊天开新话题时用，一步只演一个人的话，不会拿来回答用户
-  const bubbleKey = (m) => `${m.p}|${norm(m.x)}`;
-  const scenes = (Array.isArray(data.openings) ? data.openings : [])
-    .filter((s) => Array.isArray(s) && s.length && s.every((b) => roles.has(b?.p) && typeof b.x === 'string' && b.x.trim()))
-    .map((s) => {
-      const bubbles = s.map((b) => ({ p: b.p, x: b.x.trim() }));
-      return { bubbles, speakers: [...new Set(bubbles.map((b) => b.p))], theme: themeOf(bubbles) };
-    });
-  const sceneHeads = new Map(scenes.map((scene) => [bubbleKey(scene.bubbles[0]), scene]));
-
   // 称呼索引，长名优先，避免前缀误配
   const names = [];
   for (const [pid, person] of Object.entries(data.people ?? {})) {
@@ -321,39 +264,42 @@ export function createConductor(box, random = Math.random) {
 
   const state = {
     tunes: new Map(),      // pid -> 本步生效的口吻偏好
-    used: new Map(),       // pid -> 用过的语料
     usedSeeds: new Set(),
-    usedScenes: new Set(),
     openers: new Map(),    // 开场白 -> 话题
     context: new Map(),    // 语境指纹 -> 云端请求结果（防重复消耗）
     declined: new Set(),   // 已经选择沉默的点名
     quiet: { fp: '', n: 0 },
     cloud: { until: 0, code: '', fails: 0 },
     flight: null,
-    lastCat: '',
   };
   const tuned = (pid, code) => state.tunes.get(pid)?.includes(code) ?? false;
 
   // ───── 文本理解 ─────
 
   function mentionsOf(message) {
-    const text = String(message.x ?? '');
+    const text = String(message.x ?? '').toLowerCase();
     const strong = new Set();
     const weak = new Set();
     for (let i = 0; i < text.length; i++) {
       if (text[i] !== '@' && text[i] !== '＠') continue;
-      const hit = names.find((n) => text.startsWith(n.name, i + 1));
+      const hit = names.find((n) => text.startsWith(n.name.toLowerCase(), i + 1));
       if (hit) names.filter((n) => n.name === hit.name).forEach((n) => strong.add(n.pid));
     }
     if (message.human) {
       for (const { name, pid } of names) {
-        if (name.length < 2 || strong.has(pid) || !text.includes(name)) continue;
+        if (name.length < 2 || strong.has(pid) || !text.includes(name.toLowerCase())) continue;
         const rest = text.slice(name.length);
-        if (text.startsWith(name) && /^($|[\s，,：:!！?？~]|呢|在吗|在不|你)/.test(rest)) strong.add(pid);
+        if (text.startsWith(name.toLowerCase()) && /^($|人呢|人在哪|在不在|在么|[\s，,：:!！?？~]|呢|在吗|在不|你)/.test(rest)) strong.add(pid);
         else weak.add(pid);
       }
     }
     return { strong, weak, all: /[@＠](全体|所有人|大家|all)/i.test(text) };
+  }
+
+  // 真人消息附带的引用；对不上人或空白的当作没有
+  function quoteOf({ human, q }) {
+    const known = q?.p === 0 || roles.has(q?.p);
+    return human && known && typeof q.x === 'string' && q.x.trim() ? { p: q.p, x: q.x } : null;
   }
 
   // 去掉点名和称呼后再识别话题，避免名字里的字造成误判
@@ -361,20 +307,19 @@ export function createConductor(box, random = Math.random) {
     let out = String(raw ?? '').replace(/[@＠](全体成员|全体|所有人|大家|all)/gi, ' ');
     for (const { name } of names) {
       out = out.split(`@${name}`).join(' ').split(`＠${name}`).join(' ');
-      if (name.length >= 2) out = out.split(name).join(' ');
+      if (/^[a-z0-9]+$/i.test(name) && name.length >= 2) {
+        out = out.replace(new RegExp('(?<![a-z0-9])[@＠]?' + name + '(?![a-z0-9])', 'ig'), ' ');
+      } else if (name.length >= 2) out = out.split(name).join(' ');
     }
     return out.replace(/\s+/g, ' ').replace(/^[\s，,：:]+|\s+$/g, '');
   }
 
   const stickerLabel = (sid) => String(stickers.find((s) => s.id === sid)?.label ?? '');
   const topicOf = (m) => state.openers.get(norm(m.x)) ?? (seedNorms.has(norm(m.x)) ? m.x : undefined);
-  const sceneOf = (m) => (m.human ? undefined : sceneHeads.get(bubbleKey(m)));
-  const opensTopic = (m) => !m.human && (topicOf(m) !== undefined || sceneOf(m) !== undefined);
+  const opensTopic = (m) => !m.human && topicOf(m) !== undefined;
 
   function read(message) {
     const text = strip(message.x);
-    const scene = sceneOf(message);
-    if (scene) return { text, cats: scene.theme };
     if (!text) {
       if (message.sid) {
         const cats = classify(stickerLabel(message.sid));
@@ -438,7 +383,7 @@ export function createConductor(box, random = Math.random) {
 
     const raw = cluster.map((m) => m.x).join(' ');
     return {
-      anchor, cluster, cats, text, followP, from, fact,
+      anchor, at, cluster, cats, text, followP, from, fact,
       responders: new Set(after.map((m) => m.p)),
       botLines: after.length,
       serious: SERIOUS.test(raw) || cats[0] === '难过' || cats[0] === '生病',
@@ -447,11 +392,72 @@ export function createConductor(box, random = Math.random) {
     };
   }
 
-  // 尚未得到回应的点名；换过话题后，之前的点名不再追答
-  function findMention(list, candidates, now, { botLines, from }) {
-    for (let i = Math.max(from, list.length - 10); i < list.length; i++) {
+  // 这句话是对谁说的：引用了谁就找谁，除非同时明确 @ 了别人
+  function targetsOf(m) {
+    const { strong } = mentionsOf(m);
+    const quoted = m.q?.p;
+    if (quoted && quoted !== m.p && (!strong.size || strong.has(quoted))) return [quoted];
+    return [...strong].filter((pid) => pid !== m.p);
+  }
+
+  const hasTopic = (m) => read(m).cats.some((c) => !WEAK.has(c));
+  // 只是在接着追问，没有带出新话题
+  function keepsAsking(m) {
+    const text = strip(m.x);
+    return isNudge(text) || isPing(text) || (CLARIFY.test(text) && !hasTopic(m));
+  }
+
+  /**
+   * 最新一句真人发言是不是在要某个人解释或接着说。
+   * 自己点名或引用了就找那个人；只是短促追问，就往前找几分钟内最近一次点名或引用。
+   * 中间出现过新话题就不再往前找。返回 { targets, src, explain }，不是这种情况返回 null。
+   */
+  function directed(list, at, now) {
+    const anchor = list[at];
+    if (!anchor?.human || now - anchor.t >= FRESH_MS || mentionsOf(anchor).all) return null;
+    const text = strip(anchor.x);
+    const own = targetsOf(anchor);
+    if (own.length) {
+      const plain = !hasTopic(anchor);
+      if (isPing(text)) return { targets: own, src: at, explain: false };
+      if (isNudge(text) || CLARIFY.test(text)) return { targets: own, src: at, explain: plain || Boolean(anchor.q) };
+      const asks = /[?？]/.test(text) || read(anchor).cats.includes('问');
+      return anchor.q && own.includes(anchor.q.p) && asks ? { targets: own, src: at, explain: plain } : null;
+    }
+    if (!keepsAsking(anchor)) return null;
+    // “啥”接的是前一个人那句话。先找说话的人，避免旁人拿更早的话题来接。
+    const prev = list[at - 1];
+    if (prev && !prev.human && prev.p && anchor.t - prev.t < CLUSTER_MS
+        && /^(?:啥|什么|说啥|你说啥|你说什么)[啊呀]?[?？!！。]*$/u.test(text.trim())) {
+      return { targets: [prev.p], src: at, explain: true };
+    }
+    for (let i = at - 1; i >= 0; i--) {
+      const m = list[i];
+      if (anchor.t - m.t >= CLUSTER_MS || opensTopic(m)) return null;
+      if (!m.human) continue;
+      if (mentionsOf(m).all) return null;
+      const targets = targetsOf(m);
+      if (targets.length) return { targets, src: i, explain: Boolean(m.q) || CLARIFY.test(m.x) || isNudge(strip(m.x)) };
+      if (!keepsAsking(m)) return null;
+    }
+    return null;
+  }
+
+  // 尚未得到回应的点名，新的优先；换过话题后，之前的点名不再追答
+  function findMention(list, candidates, now, { botLines, from, at, cluster }) {
+    const turnsAway = (m) => mentionsOf(m).all || targetsOf(m).length > 0 || (!keepsAsking(m) && hasTopic(m));
+    let moved = false; // 比眼前这条更新的真人发言里，是否已经转去说别的
+    const first = Math.max(from, list.length - 10);
+    const order = [];
+    for (let i = list.length - 1; i >= first; i--) if (list[i].human) order.push(i);
+    if (list.length && !list[list.length - 1].human) order.push(list.length - 1);
+    for (const i of order) {
       const m = list[i];
       if (now - m.t > FRESH_MS) continue;
+      // 用户已经转去说别的：隔着别人发言的旧点名、没等到的解释都不再追
+      const stale = moved && m.human && (i <= at - cluster.length || keepsAsking(m));
+      if (m.human) moved ||= turnsAway(m);
+      if (stale) continue;
       for (const pid of mentionsOf(m).strong) {
         const key = `${m.t}|${m.x}|${pid}`;
         if (!candidates.includes(pid) || pid === m.p || state.declined.has(key)) continue;
@@ -523,49 +529,13 @@ export function createConductor(box, random = Math.random) {
     const last = list[list.length - 1];
     const others = candidates.filter((p) => !(last && !last.human && last.p === p));
     const cats = seed ? classify(seed) : ['开场'];
-    const hint = { text: seed, cats, asking: DISLIKE.ask.test(seed) };
+    const hint = { text: seed, cats, asking: /[?？]|[吗呢][~～。！!]*$/.test(seed) };
     const pid = choose(others.length ? others : candidates, list, hint, now);
     return { pid, goal: sampleGoal(pid, 'open'), kind: seed ? 'seed' : 'open', seed, cats, text: seed, topic: true };
   }
 
-  // 场景里从 at 开始、同一个人连着说的几句
-  function scenePlan({ bubbles }, at) {
-    const pid = bubbles[at].p;
-    let end = at + 1;
-    while (end < bubbles.length && end - at < MAX_LINES && bubbles[end].p === pid) end++;
-    return { pid, goal: end - at, kind: 'scene', cats: ['泛'], texts: bubbles.slice(at, end).map((b) => b.x) };
-  }
-
-  // 接着演没说完的场景。进度直接从聊天记录里认：中间插进任何别的话，就不再往下演
-  function continueScene(list, candidates, now) {
-    const last = list[list.length - 1];
-    if (!last || last.human || now - last.t >= FRESH_MS) return null;
-    for (const scene of scenes) {
-      if (!scene.speakers.every((p) => candidates.includes(p))) continue;
-      for (let at = Math.min(scene.bubbles.length - 1, list.length); at > 0; at--) {
-        const said = list.slice(-at);
-        if (said.every((m, i) => !m.human && !m.sid && m.p === scene.bubbles[i].p && m.x === scene.bubbles[i].x)) return scenePlan(scene, at);
-      }
-    }
-    return null;
-  }
-
-  function startScene(list, candidates, cats) {
-    const said = new Set(list.map(bubbleKey));
-    const fresh = scenes.filter((s) => !state.usedScenes.has(s) && !said.has(bubbleKey(s.bubbles[0]))
-      && s.speakers.every((p) => candidates.includes(p)));
-    if (!fresh.length) return null;
-    const last = list[list.length - 1];
-    const scene = weighted(fresh, fresh.map((s) => (s.theme.some((a) => cats.some((b) => related(a, b))) ? 4 : 1)
-      * (last && last.p === s.bubbles[0].p ? 0.4 : 1)));
-    state.usedScenes.add(scene);
-    return scenePlan(scene, 0);
-  }
-
-  // 返回本步计划；null 表示没人说话。offline 表示离线自动聊天，只有它能用预写场景
-  function decide(list, candidates, seed, auto, fp, now, offline) {
-    const newTopic = (cats) => (offline && startScene(list, candidates, cats))
-      || topicPlan(list, candidates, pickSeed(list, cats), now);
+  function decide(list, candidates, seed, auto, fp, now) {
+    const newTopic = (cats) => topicPlan(list, candidates, pickSeed(list, cats), now);
     if (!candidates.length) return null;
     if (state.quiet.fp !== fp) state.quiet = { fp, n: 0 };
     const last = list[list.length - 1];
@@ -578,7 +548,7 @@ export function createConductor(box, random = Math.random) {
     const info = analyze(list);
     const { anchor, cats, responders } = info;
     const marks = anchor?.human ? mentionsOf(anchor) : { strong: new Set(), weak: new Set(), all: false };
-    const hint = { text: info.text, cats, followP: info.followP, weak: marks.weak, prevP: anchor?.p ?? last.p };
+    const hint = { text: info.text, cats, followP: anchor?.q?.p || info.followP, weak: marks.weak, prevP: anchor?.p ?? last.p };
     const base = { cats, text: info.text, fact: info.fact, serious: info.serious || info.crisisRecent, seed: '', kind: 'reply' };
 
     if (info.crisisNow && !responders.size) {
@@ -587,7 +557,28 @@ export function createConductor(box, random = Math.random) {
       return { ...base, pid, goal: 2, crisis: true };
     }
 
-    const mention = findMention(list, candidates, now, info);
+    // 追问和要求解释：由当事人接一次，旁人不抢答也不附和
+    const follow = info.crisisNow ? null : directed(list, info.at, now);
+    const wanted = follow ? follow.targets.filter((p) => candidates.includes(p)) : [];
+    const followKey = (p) => `${anchor.t}|${anchor.x}|${p}`;
+    const owner = wanted.find((p) => !responders.has(p) && !state.declined.has(followKey(p)));
+    if (owner) {
+      const source = list[follow.src];
+      const answered = list.slice(follow.src + 1, info.at).some((m) => !m.human && m.p === owner);
+      const explain = follow.explain || answered;
+      // 当初的问题还没人答过，就接着答那个问题
+      const own = explain || info.cluster.includes(source) ? { cats, text: info.text, fact: info.fact }
+        : { ...read(source), fact: asksFact(strip(source.x)) };
+      const goal = sampleGoal(owner, 'reply');
+      const serious = base.serious || SERIOUS.test(source.x);
+      return {
+        ...base, ...own, pid: owner, pending: true, mention: followKey(owner), serious,
+        explain,
+        goal: serious ? Math.min(goal, 2) : goal,
+      };
+    }
+
+    const mention = wanted.length ? null : findMention(list, candidates, now, info);
     if (mention) {
       const inCluster = info.cluster.includes(mention.message);
       const own = inCluster ? { cats, text: info.text } : read(mention.message);
@@ -605,14 +596,15 @@ export function createConductor(box, random = Math.random) {
     let ended = false;
     if (info.crisisRecent && !anchor?.human) ended = true;
     else if (info.crisisNow) ended = true; // 危机关怀只发一次，不围观
-    else if (anchor && sceneOf(anchor) && cats[0] === '泛') ended = true; // 场景已说完又认不出主题，不拿闲话硬接
+    else if (wanted.length) ended = true; // 当事人已经接过或选择不说
     else if (anchor && now - anchor.t < FRESH_MS) {
       const cap = marks.all ? MAX_LINES : CAP[cats[0]] ?? 3;
       if (!k) {
         chance = !anchor.human ? 0.8 : marks.all ? 1 : EAGER.has(cats[0]) ? 0.97
           : cats[0] === '泛' ? 0.85 : cats[0] === '笑' || cats[0] === '图' ? 0.6 : 0.93;
         // 点名的是在场角色以外的人时，旁人少插嘴
-        if (marks.strong.size && !candidates.some((p) => marks.strong.has(p))) chance *= 0.25;
+        // 追问的当事人不在场也一样；只剩一个人可选时是用户专门请 TA 说，不压
+        if (candidates.length > 1 && ((marks.strong.size && !candidates.some((p) => marks.strong.has(p))) || follow)) chance *= 0.25;
       } else if (k < cap && info.botLines < 10) {
         chance = (auto ? 0.65 : 0.4) * (FESTIVE.has(cats[0]) ? 0.92 : 0.75) ** (k - 1);
         if (info.serious) chance *= 0.4;
@@ -645,132 +637,10 @@ export function createConductor(box, random = Math.random) {
       const farewell = cats[0] === '晚安' || cats[0] === '告辞';
       let fresh = age > 180_000 ? 0.6 : farewell ? 0 : age > 45_000 ? 0.25
         : state.quiet.n >= 4 ? 0.2 : ended ? 0.03 : 0;
-      if (offline && age <= 180_000) {
-        // 离线自聊：先冷场再转场；用户刚参与过的话题多等一拍。界面连续静默 3 步会停，所以第 3 步必转
-        const wait = anchor?.human ? 2 : 1;
-        fresh = farewell || state.quiet.n < wait ? 0 : state.quiet.n > 1 ? 1 : 0.7;
-      }
       if (random() < fresh) return newTopic(cats);
     }
     state.quiet.n++;
     return null;
-  }
-
-  // ───── 本地语料 ─────
-
-  // 按口吻偏好缩小选择范围，总是整组取舍；筛完没有剩下就放弃这项偏好
-  function suit(pid, options) {
-    let kept = options;
-    for (const [code, re] of Object.entries(DISLIKE)) {
-      if (!tuned(pid, code)) continue;
-      const rest = kept.filter((option) => !option.some((line) => re.test(line)));
-      if (rest.length) kept = rest;
-    }
-    const long = tuned(pid, 'long');
-    if (long || tuned(pid, 'more')) {
-      const size = (option) => option.join('').length;
-      const sorted = [...kept].sort((a, b) => size(a) - size(b));
-      const half = Math.ceil(sorted.length / 2);
-      kept = long ? sorted.slice(0, half) : sorted.slice(-half);
-    }
-    return kept;
-  }
-
-  // heard：用户最近说过的话；styled：是否按口吻偏好挑选；fit：只用整组都匹配的本角色语料
-  function pickOption(pid, cat, slots, blocked, { heard = [], styled = false, fit } = {}) {
-    // 不把用户刚说的话换个标点再说一遍
-    const echoes = (line) => {
-      const n = norm(line);
-      return n.length >= 4 && !FESTIVE.has(cat) && heard.some((h) => h.includes(n) || n.includes(h));
-    };
-    const usable = (source) => (source ?? [])
-      .map((option) => (Array.isArray(option) ? option : [option]).map((line) => {
-        let missing = false;
-        const text = String(line).replace(/\{(\w+)\}/g, (_, key) => {
-          if (Object.hasOwn(slots, key)) return slots[key];
-          missing = true;
-          return '';
-        });
-        return missing ? '' : text.trim();
-      }))
-      .filter((option) => option.length
-        && option.every((line) => line && !ODD.test(line) && !blocked.has(norm(line)) && !echoes(line)));
-    let options = usable(roles.get(pid).lines?.[cat]);
-    if (fit) options = options.filter((option) => option.every((line) => fit.test(line)));
-    else if (!options.length) options = usable(BASIC[cat]);
-    if (!options.length) return [];
-    const used = state.used.get(pid) ?? new Set();
-    const key = (option) => `${cat}|${option.join('|')}`;
-    const liked = styled ? suit(pid, options) : options;
-    const unused = liked.filter((o) => !used.has(key(o)));
-    const pool = unused.length ? unused : liked;
-    const chosen = pool[Math.min(pool.length - 1, Math.floor(random() * pool.length))];
-    used.delete(key(chosen));
-    used.add(key(chosen));
-    bounded(used, 80);
-    state.used.set(pid, used);
-    chosen.forEach((line) => blocked.add(norm(line)));
-    return chosen;
-  }
-
-  function honestAnswer(pid) {
-    const option = pickOption(pid, '真人', {}, new Set());
-    const text = option.join('');
-    return option.length && DISCLOSES.test(text) && !DENIES.test(text) ? option : [HONEST_LINE];
-  }
-
-  function compose(plan, list) {
-    const { pid, goal, serious } = plan;
-    const [main, second] = plan.cats;
-    if (main === '真人') return honestAnswer(pid);
-    const slots = extractSlots(plan.text, plan.cats);
-    const blocked = new Set(list.slice(-40).map((m) => norm(m.x)));
-    const heard = list.slice(-12).filter((m) => m.human).map((m) => norm(m.x)).filter((t) => t.length >= 4);
-    // 时间、人数问题不用角色闲聊语料，免得答非所问或瞎猜数字；别人应过了就不再接
-    if (plan.fact) {
-      const fresh = plan.pending || plan.mention ? UNSURE.filter((line) => !blocked.has(norm(line))).map((line) => [line]) : [];
-      const options = fresh.length ? suit(pid, fresh) : [];
-      return options.length ? options[Math.floor(random() * options.length)] : [];
-    }
-    // 严肃时不按偏好筛掉关心的话
-    const take = (cat, fit) => pickOption(pid, cat, slots, blocked, { heard, styled: !serious, fit });
-    let parts = [];
-
-    if (plan.topic) {
-      if (plan.seed && !blocked.has(norm(plan.seed))) {
-        // 话题前只加招呼式的短句；自带话题的开场白会和 seed 打架
-        if (random() < 0.5) parts = take('开场').slice(0, 1).filter((x) => x.length <= 10 && classify(x).every((c) => MOMENT.has(c)));
-        parts.push(plan.seed);
-      } else parts = take('开场');
-      return parts.slice(0, MAX_LINES);
-    }
-
-    // 主话题 -> 次话题 -> 有限兜底；接别人的话时宁可不说，也不硬聊
-    const asking = plan.cats.some((c) => ASKING.has(c));
-    const fallback = serious ? ['应声']
-      : asking ? (plan.pending ? ['问'] : [])
-        : plan.mention ? ['应声', '泛']
-          : plan.pending || (state.lastCat !== '泛' && random() < 0.35) ? ['泛'] : [];
-    const chain = [main, second, ...fallback].filter((c) => c && !(serious && ['笑', '拆台', '离谱'].includes(c)));
-    let used = '';
-    const fit = !serious && plan.pending ? COMPATIBLE[main] : undefined;
-    for (const cat of chain) {
-      // 轮到中性兜底前，先看本角色有没有接得上的话；仍按原话题记账，避免再连发闲话
-      if (fit && cat === '问') {
-        parts = [...take('泛', fit)];
-        if (parts.length) { used = main; break; }
-      }
-      parts = [...take(cat)];
-      if (parts.length) { used = cat; break; }
-    }
-    if (!parts.length) return [];
-    state.lastCat = used;
-
-    // 连发：先顺着同一语境里相近的另一个话头，再补一句同类；希望 TA 多说点时更容易补
-    const more = !serious && !ONCE.has(used);
-    if (more && goal > parts.length && second && second !== used && !MOMENT.has(second) && related(used, second)) parts.push(...take(second));
-    if (more && goal >= (tuned(pid, 'more') ? 2 : 3) && goal > parts.length) parts.push(...take(used));
-    return parts.slice(0, Math.min(MAX_LINES, Math.max(goal, 2)));
   }
 
   function findSticker(plan, list) {
@@ -783,14 +653,14 @@ export function createConductor(box, random = Math.random) {
 
   // ───── 输出 ─────
 
-  function finish(plan, list, texts, source, reason, remaining) {
+  function finish(plan, list, texts, remaining) {
     if (plan.topic) {
       if (plan.seed) state.usedSeeds.add(plan.seed);
       for (const text of texts) state.openers.set(norm(text), plan.seed || text);
       bounded(state.openers, 60);
     }
     const items = texts.map((x) => ({ x, sid: '' }));
-    const sid = plan.crisis || plan.cats[0] === '真人' || items.length >= MAX_LINES ? '' : findSticker(plan, list);
+    const sid = plan.crisis || plan.explain || plan.cats[0] === '真人' || items.length >= MAX_LINES ? '' : findSticker(plan, list);
     if (sid) items.push({ x: '', sid });
     const lines = items.map((item, i) => ({
       ...item,
@@ -798,17 +668,9 @@ export function createConductor(box, random = Math.random) {
         ? 500 + random() * (plan.mention ? 700 : 1600)
         : 400 + Math.min(item.x.length, 40) * 60 + random() * 700),
     }));
-    const out = { p: plan.pid, lines, source, reason };
+    const out = { p: plan.pid, lines, source: 'gpt', reason: '' };
     if (Number.isFinite(remaining)) out.remaining = remaining;
     return out;
-  }
-
-  function local(plan, list, reason) {
-    const texts = plan.texts ?? (plan.crisis ? CRISIS_LINES : compose(plan, list));
-    if (texts.length) return finish(plan, list, texts, 'local', reason);
-    state.quiet.n++; // 选中的人没话可接，也算一次冷场
-    if (plan.mention) state.declined.add(plan.mention);
-    return silent(reason);
   }
 
   // ───── 云端 ─────
@@ -817,7 +679,9 @@ export function createConductor(box, random = Math.random) {
     return list.map((m) => {
       const sticker = m.sid ? `[表情：${stickerLabel(m.sid) || '贴图'}]` : '';
       const text = disguise.hide([m.x.trim(), sticker].filter(Boolean).join(' '));
-      return { p: m.p, x: clip(text, 180), human: m.human };
+      // 先隐去昵称再截短，免得截出半个昵称
+      const quote = m.q ? [...disguise.hide(m.q.x).trim()].slice(0, QUOTE_MAX).join('') : '';
+      return { p: m.p, x: clip(text, 180), human: m.human, ...(quote ? { q: { p: m.q.p, x: quote } } : {}) };
     }).filter((m) => m.x).slice(-12);
   }
 
@@ -859,7 +723,7 @@ export function createConductor(box, random = Math.random) {
       return silent();
     }
     if (Date.now() < state.cloud.until && (auto || STICKY.has(state.cloud.code))) {
-      return local(plan, list, state.cloud.code);
+      return silent(state.cloud.code);
     }
 
     const body = {
@@ -888,7 +752,8 @@ export function createConductor(box, random = Math.random) {
       const code = Object.hasOwn(COOLDOWN, error?.code) ? error.code : 'UPSTREAM';
       coolDown(code);
       if (humanMark(messages) !== mark) return silent('INTERRUPTED');
-      return local(plan, list, code);
+      state.context.delete(key);
+      return silent(code);
     } finally {
       signal?.removeEventListener('abort', relay);
       if (state.flight === flight) state.flight = null;
@@ -908,7 +773,7 @@ export function createConductor(box, random = Math.random) {
       return silent('', response.remaining);
     }
     state.context.delete(key);
-    return finish(plan, list, texts, 'gpt', '', response.remaining);
+    return finish(plan, list, texts, response.remaining);
   }
 
   // 人类发言的指纹，用来发现“打断”
@@ -923,6 +788,7 @@ export function createConductor(box, random = Math.random) {
     messages = [], self = 0, enabled = [], seed = '', auto = false, cloud = false, tuning = {}, signal,
   } = {}) {
     if (signal?.aborted) return silent('ABORTED');
+    if (!cloud) return silent('OFFLINE');
     const mark = humanMark(messages);
     if (state.flight && !state.flight.controller.signal.aborted) {
       if (state.flight.mark === mark) return silent('BUSY');
@@ -935,7 +801,7 @@ export function createConductor(box, random = Math.random) {
       .filter((m) => m && Number.isInteger(m.p) && m.p >= 0)
       .map((m) => ({
         p: m.p, x: String(m.x ?? ''), human: Boolean(m.human),
-        t: Number.isFinite(m.t) ? m.t : now, sid: m.sid || '',
+        t: Number.isFinite(m.t) ? m.t : now, sid: m.sid || '', q: quoteOf(m),
       }));
     const candidates = [...new Set(enabled.map(Number))].filter((p) => roles.has(p) && p !== Number(self));
     state.tunes = new Map(candidates.map((p) => [p, cleanTunes(tuning?.[p])]).filter(([, codes]) => codes.length));
@@ -943,12 +809,8 @@ export function createConductor(box, random = Math.random) {
     const fp = `${messages.length}|${tail?.t}|${tail?.p}|${tail?.x}|${tail?.sid}`;
     const topic = clip(String(seed ?? '').trim(), 140);
 
-    const offline = auto && !cloud;
-    const plan = (offline && !topic && continueScene(list, candidates, now))
-      || decide(list, candidates, topic, auto, fp, now, offline);
+    const plan = decide(list, candidates, topic, auto, fp, now);
     if (!plan) return silent();
-    // 危机关怀与身份询问固定走本地，保证回答稳妥且不耗额度
-    if (plan.crisis || plan.cats[0] === '真人' || !cloud) return local(plan, list, '');
     return remote(plan, list, { messages, auto, signal, fp, mark });
   }
 

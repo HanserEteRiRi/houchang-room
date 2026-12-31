@@ -1,15 +1,16 @@
 // 主控：开门 → 聊天流 → 单步调度。界面细节在 ui-*.js。
 import {
-  $, clamp, clock, createImages, createLayers, h, icon, onHold, pick, shuffle, sleep, within,
+  $, clamp, clock, createImages, createLayers, h, icon, onHold, pick, sleep, within,
 } from './ui-kit.js';
 import { createMembers } from './ui-members.js';
-import { createSettings } from './ui-settings.js?v=31r3';
+import { createSettings } from './ui-settings.js?v=31r5';
 import { createTray, createViewer } from './ui-tray.js';
 import { cleanTuning, createTuning, tuneSummary } from './ui-tuning.js';
 
 const KEEP = 400; // 页面最多保留的消息数
 const SAVE = 200; // 本机最多保存的消息数
 const TEXT_MAX = 180;
+const QUOTE_SHOW = 80; // 引用在界面上显示的长度
 const STAMP_GAP = 5 * 60 * 1000;
 const STEP_LIMIT = 60 * 1000;
 const HANDOVER_LIMIT = 2000; // 换段时等上一步退出的上限，下游不理会中断也不会卡死
@@ -24,7 +25,7 @@ const RETRY_WAITS = [8 * 1000, 20 * 1000, 45 * 1000, 90 * 1000]; // 之后一直
 const BEAT = 60 * 1000; // 已连上且空闲时的健康检查间隔
 const WAKE_GAP = 5 * 1000; // 刚查过就不因页面事件再查一遍
 const SLUMP_LIMIT = 3; // 探测说在线、回复却接连失败到这个次数，就不再自动重连
-const RECOVERABLE = new Set(['OFFLINE', 'TIMEOUT', 'AUTH']); // 配额、配置和上游问题等用户手动重试
+const RECOVERABLE = new Set(['OFFLINE', 'TIMEOUT', 'AUTH', 'BUSY']); // 配额、配置和上游问题等用户手动重试
 const REASONS = {
   OFFLINE: 'GPT 不在线',
   QUOTA: 'GPT 账户配额不足',
@@ -34,57 +35,7 @@ const REASONS = {
   INVALID: 'GPT 回复异常',
   UPSTREAM: 'GPT 服务异常',
 };
-const FATAL = new Set(['OFFLINE', 'QUOTA', 'AUTH']); // 一次就降级，其余连错两次才降级
 const reasonText = (code) => REASONS[code] ?? 'GPT 暂不可用';
-
-/* ---------- 开场素材：纯函数，host/test-entry.mjs 会按这两个分节标题取出来测 ---------- */
-
-// 气泡里的心情 -> 贴图说明；两边都对得上才配图
-const MOODS = [
-  [/哈{2,}|笑死|笑哭|乐死|绷不住/, /笑|哈哈|乐/],
-  [/好耶|太好了|恭喜|终于/, /好耶|庆|赞|恭喜|开心|撒花/],
-  [/好困|困了|困死|好累|累死|累了|想睡/, /困|累|睡|瘫/],
-  [/[?？]{2,}|离谱|不是吧|什么鬼/, /问号|疑|懵|惊|无语/],
-  [/好饿|饿了|饿死|好馋|馋了|好香/, /馋|饿|吃/],
-  [/呜呜|难过|想哭|心疼/, /哭|呜|泪|抱抱/],
-  [/谢谢|感谢|多谢/, /谢/],
-];
-
-/** 随机挑一组场景：里面每个人都得在 allowed 里，缺一个就整组不用。 */
-function pickScene(openings, allowed, random = Math.random) {
-  const ready = openings.filter((scene) => Array.isArray(scene) && scene.length
-    && scene.every((b) => allowed.includes(b?.p) && typeof b.x === 'string' && b.x.trim()));
-  return ready[Math.floor(random() * ready.length)] ?? null;
-}
-
-/** 补齐消息字段并整段平移，让最后一条刚好发生在片刻之前。 */
-function settle(made, now = Date.now()) {
-  const shift = now - 20 * 1000 - (made.at(-1)?.t ?? 0);
-  return made.map((m, i) => ({ ...m, id: i + 1, q: null, human: false, t: Math.round(m.t + shift) }));
-}
-
-/** 场景 -> 消息。整段最多配一张贴图，只用说这句话的人自己的。 */
-function sceneMessages(scene, stickers, now = Date.now(), random = Math.random) {
-  const made = [];
-  let t = 0;
-  let dressed = false;
-  scene.forEach(({ p, x }, i) => {
-    const text = x.trim();
-    // 自己连发快一些；换人接话要留出看消息和打字的时间
-    const [base, spread] = scene[i - 1]?.p === p ? [1500, 1500] : [4000, 6000];
-    if (i) t += base + Math.min(text.length, 40) * 180 + random() * spread;
-    made.push({ p, x: text, sid: '', t });
-    if (dressed || scene[i + 1]?.p === p) return; // 不插在同一个人的连发中间
-    const fits = stickers.filter((s) => s.owners?.includes(p)
-      && MOODS.some(([said, label]) => said.test(text) && label.test(s.label ?? '')));
-    if (!fits.length) return;
-    const sticker = fits[Math.floor(random() * fits.length)];
-    dressed = true;
-    t += 2500;
-    made.push({ p, x: `[表情：${sticker.label}]`, sid: sticker.id, t });
-  });
-  return settle(made, now);
-}
 
 /* ---------- 门厅 ---------- */
 
@@ -113,7 +64,7 @@ async function boot() {
     $('gate-retry').hidden = false;
   }, 12000);
   try {
-    const [{ openRoom }, { createConductor }] = await Promise.all([import('./box.js?v=31r3'), import('./conductor.js?v=31r3')]);
+    const [{ openRoom }, { createConductor }] = await Promise.all([import('./box.js?v=31r5'), import('./conductor.js?v=31r5')]);
     modulesReady = true;
     const box = await openRoom();
     await enterRoom(box, createConductor(box));
@@ -142,7 +93,6 @@ async function enterRoom(box, conductor) {
     stickers: box.data.stickers ?? [],
     roles: box.data.roles ?? [],
     seeds: box.data.seeds ?? [],
-    openings: Array.isArray(box.data.openings) ? box.data.openings : [],
   };
   const roles = new Map(data.roles.map((role) => [role.pid, role]));
   const stickers = new Map(data.stickers.map((sticker) => [sticker.id, sticker]));
@@ -158,7 +108,7 @@ async function enterRoom(box, conductor) {
   const cfg = {
     self: 0,
     enabled: [...roles.keys()],
-    mode: 'local',
+    mode: '',
     consent: false,
     speed: 'normal',
     motion: !matchMedia('(prefers-reduced-motion: reduce)').matches,
@@ -170,12 +120,11 @@ async function enterRoom(box, conductor) {
   let nextId = 1;
   let quoted = null;
   let run = null; // 当前这一段对话
-  let auto = false; // 自动聊天开关，只能由用户手动打开
+  let auto = false; // 自动聊天开关，进房默认开启，暂停或切到后台后不自行恢复
   let cloudAt = -Infinity; // 上次云端请求的发起时刻，跨对话段共享
   let resume = null; // 切到后台时没聊完的普通回应
   let typing = '';
   let degraded = ''; // GPT 降级原因
-  let fails = 0;
   let stick = true; // 是否贴着底部
   let missed = 0;
   let preview;
@@ -291,7 +240,7 @@ async function enterRoom(box, conductor) {
   }
 
   function quoteNode(m) {
-    const text = `${person(m.q.p).name}：${m.q.x}`;
+    const text = `${person(m.q.p).name}：${m.q.x.slice(0, QUOTE_SHOW)}`;
     return h('button', {
       class: 'quoted', text, 'aria-label': `查看被引用的消息 ${text}`,
       onclick: () => {
@@ -414,8 +363,9 @@ async function enterRoom(box, conductor) {
       const sid = stickers.has(m.sid) ? m.sid : '';
       if (!x && !sid) continue;
       const q = m.q && Number.isInteger(m.q.id) && (m.q.p === 0 || data.people[m.q.p])
-        ? { id: m.q.id, p: m.q.p, x: String(m.q.x ?? '').slice(0, 80) } : null;
-      out.push({ id: Number.isInteger(m.id) ? m.id : out.length + 1, p: m.p, x, sid, q, t: m.t, human: Boolean(m.human) });
+        ? { id: m.q.id, p: m.q.p, x: String(m.q.x ?? '').slice(0, 500) } : null;
+      out.push({ id: Number.isInteger(m.id) ? m.id : out.length + 1, p: m.p, x, sid, q, t: m.t, human: Boolean(m.human),
+        source: ['gpt', 'fallback', 'local', 'sticker', 'opening'].includes(m.source) ? m.source : '' });
     }
     return out;
   }
@@ -435,7 +385,8 @@ async function enterRoom(box, conductor) {
     }
     if (raw.speed in PACE) cfg.speed = raw.speed;
     for (const key of ['consent', 'motion', 'autosave']) if (typeof raw[key] === 'boolean') cfg[key] = raw[key];
-    if (raw.mode === 'cloud' && cfg.consent) cfg.mode = 'cloud';
+    cfg.consent = raw.mode === 'cloud' && raw.consent === true;
+    if (cfg.consent) cfg.mode = 'cloud';
     cfg.tuning = cleanTuning(raw.tuning, roles.keys());
   }
 
@@ -480,16 +431,15 @@ async function enterRoom(box, conductor) {
   /* ---------- 状态栏 ---------- */
 
   function paintStatus() {
-    const cloud = cloudReady() && !run?.local;
     const state = linkState();
     let extra = '';
-    if (state === 'connecting') extra = '正在连接 GPT…';
+    if (state === 'connecting') extra = '正在连接…';
     else if (typing) extra = typing;
     else if (state === 'failed') extra = `${reasonText(degraded)}，${canHeal() ? '将自动重连' : '可重试'}`;
-    else if (state === 'ready') extra = 'GPT 已恢复，稍后切回';
+    else if (state !== 'ok') extra = '待连接';
     else if (auto) extra = '自动聊天中';
-    else if (state === 'ok') extra = '已连接';
-    $('status-text').textContent = `AI模拟 · ${cloud ? 'GPT' : '本地'}${extra ? ` · ${extra}` : ''}`;
+    else extra = '自动聊天已暂停';
+    $('status-text').textContent = 'AI模拟 · GPT · ' + extra;
     $('status').dataset.state = state === 'failed' ? 'warn' : run || state === 'connecting' ? 'busy' : 'idle';
     $('t-auto').setAttribute('aria-pressed', String(auto));
     $('t-auto').setAttribute('aria-label', auto ? '暂停自动聊天' : '让大家自己聊');
@@ -517,11 +467,12 @@ async function enterRoom(box, conductor) {
 
   function stopAll() {
     auto = false;
-    adopt();
+    pending = null;
     stopRun();
   }
 
-  const toConductor = (source) => source.map(({ p, x, human, t, sid }) => ({ p, x, human, t, sid }));
+  // 引用只在真人消息上带，且不带本地消息 id。host/test-conductor.mjs 会按这一行取出来测，请保持单行
+  const toConductor = (source) => source.map(({ p, x, human, t, sid, q }) => ({ p, x, human, t, sid, ...(human && q ? { q: { p: q.p, x: q.x } } : {}) }));
 
   let flying = null; // 尚未落定的 conductor.step，跨对话段共享
 
@@ -580,20 +531,27 @@ async function enterRoom(box, conductor) {
 
   const restTime = () => REST_MIN + Math.random() * REST_SPREAD;
 
-  function noteSource(res, askedCloud) {
-    if (!askedCloud) return;
-    if (!res.reason) {
-      fails = 0;
-      if (res.source === 'gpt') slumps = 0; // 真的回复过才算恢复
-      return;
-    }
-    fails += 1;
-    if (!FATAL.has(res.reason) && fails < 2) return;
-    degraded = res.reason;
+  let pending = null;
+  let firstVisit = false;
+
+  function startPending() {
+    if (!cloudReady() || away || document.hidden || run || !pending) return;
+    const args = pending;
+    pending = null;
+    startRun(args);
+  }
+
+  function noteFailure(reason, args) {
+    degraded = reason;
     link = '';
-    tries = slumps; // 反复连上又断时，从更长的一档等起
-    slumps += 1;
-    tip(`${reasonText(degraded)}，已切到本地${canHeal() ? '，将自动重连' : ''}`, '重试', () => setMode('cloud'));
+    tries = slumps++;
+    if (!canHeal()) auto = false;
+    pending = auto ? args : null;
+    const last = messages.at(-1);
+    tip(reasonText(reason) + (canHeal() ? '，正在等待重连' : '，回复已暂停'), '重试', () => {
+      if (run || messages.at(-1) !== last) return;
+      startRun(args);
+    });
     watch();
   }
 
@@ -601,16 +559,23 @@ async function enterRoom(box, conductor) {
    * 开始一段对话，并打断上一段。每步只有一人说话；
    * 逐条送出时随时可中断，所以用户能在连发的空隙插话。
    */
-  async function startRun({ turns = 1, seed = '', only = 0, local = false, warm = 0 } = {}) {
+  async function startRun({ turns = 1, seed = '', only = 0, warm = 0 } = {}) {
     stopRun();
     if (!only && !speakers().length) {
+      pending = null;
       auto = false;
-      adopt();
       paintStatus();
       tip('现在没有人能发言', '去选人', () => settings.open('identity'));
       return;
     }
-    const me = { ctrl: new AbortController(), left: turns, seed, only, local, quiet: 0 };
+    if (document.hidden || away) return;
+    if (!cloudReady()) {
+      pending = { turns, seed, only, warm };
+      if (link !== 'connecting' && link !== 'asking') await setMode('cloud');
+      return;
+    }
+    pending = null;
+    const me = { ctrl: new AbortController(), left: turns, seed, only, quiet: 0 };
     run = me;
     const { signal } = me.ctrl;
     paintStatus();
@@ -623,8 +588,8 @@ async function enterRoom(box, conductor) {
           continue; // 等待期间模式和消息可能变了，重新判断
         }
 
-        const cloud = cloudReady() && !me.local;
-        if (auto && cloud) {
+        if (!cloudReady() || document.hidden || away) return;
+        if (auto) {
           // 只补足还差的时间；气泡和停顿已经花掉的不重复等
           const gap = cloudAt + CLOUD_GAP - performance.now();
           if (gap > 0) {
@@ -633,22 +598,24 @@ async function enterRoom(box, conductor) {
           }
         }
         const began = performance.now();
-        if (cloud) {
-          cloudAt = began;
-          setTyping('正在回复');
-        }
+        cloudAt = began;
+        setTyping('正在回复');
         const res = await stepOnce({
           messages: toConductor(messages),
           self: cfg.self,
           enabled: me.only ? [me.only] : speakers(),
           seed: me.seed,
           auto,
-          cloud,
+          cloud: true,
           tuning: cfg.tuning,
         }, signal);
         if (signal.aborted) return;
         me.left -= 1;
-        noteSource(res, cloud);
+        if (res.reason || (res.lines?.length && res.source !== 'gpt')) {
+          noteFailure(res.reason || 'INVALID', { turns: 1, seed: me.seed, only: me.only });
+          return;
+        }
+        if (res.source === 'gpt') slumps = 0;
 
         if (!res.p || !res.lines?.length) {
           setTyping('');
@@ -679,14 +646,12 @@ async function enterRoom(box, conductor) {
     } catch (error) {
       if (signal.aborted) return;
       console.error(error);
-      // 自动模式下出错也只是歇一会儿再接上；startRun 会先收掉当前这段
-      if (auto) startRun({ warm: restTime(), local });
-      else tip('刚才没接上话', '再试一次', () => startRun({ turns: 2 }));
+      auto = false;
+      tip('刚才没接上话', '再试一次', () => startRun({ turns: 1 }));
     } finally {
       if (run === me) {
         run = null;
         typing = '';
-        adopt();
         paintStatus();
       }
     }
@@ -703,7 +668,10 @@ async function enterRoom(box, conductor) {
       setTyping('');
       const sid = stickers.has(line.sid) ? line.sid : '';
       const x = String(line.x ?? '');
-      if (x || sid) push({ p: res.p, x, sid, human: false, t: Date.now() });
+      if (x || sid) {
+        const source = sid ? 'sticker' : 'gpt';
+        push({ p: res.p, x, sid, human: false, source, t: Date.now() });
+      }
     }
   }
 
@@ -727,15 +695,14 @@ async function enterRoom(box, conductor) {
     }
     if (!speakers().length) { startRun(); return; } // 由 startRun 提示去选人
     auto = true;
-    adopt();
-    toast(cloudReady() ? '大家自己聊，GPT 按实际用量计费' : '大家自己聊起来了');
+    if (cloudReady()) toast('自动聊天已开启，GPT 按实际用量计费');
     startRun();
   }
 
-  const replyTurns = () => pick(cloudReady() ? [1, 1, 2, 2, 3] : [1, 2, 2, 3, 3, 4]);
+  const replyTurns = () => pick([1, 1, 2, 2, 3]);
 
   /* 连接状态：cfg.mode 是偏好，只有探测成功（link 为 ok）才算真的在用 GPT */
-  let link = ''; // '' | 'asking'（等用户同意） | 'connecting' | 'ready'（已恢复，等本地这段说完） | 'ok'
+  let link = ''; // '' | 'asking'（等用户同意） | 'connecting' | 'ok'
   let modeTicket = 0; // 每次改选加一，过期的异步回调据此作废
   let probing = null; // 进行中的探测；取消后再点也复用它，不会并发
   let checkedAt = -Infinity; // 上次探测结束的时刻
@@ -750,15 +717,13 @@ async function enterRoom(box, conductor) {
 
   const wantsCloud = () => cfg.mode === 'cloud' && cfg.consent;
   const cloudReady = () => wantsCloud() && link === 'ok' && !degraded;
-  const shownMode = () => (cloudReady() ? 'cloud' : 'local');
   const canHeal = () => wantsCloud() && RECOVERABLE.has(degraded) && slumps < SLUMP_LIMIT;
   const canWatch = () => wantsCloud() && !away && !document.hidden;
 
-  /** 给界面用的状态：'' | 'connecting' | 'ready' | 'ok' | 'failed' */
+  /** 给界面用的状态：'' | 'connecting' | 'ok' | 'failed' */
   function linkState() {
     if (link === 'connecting') return link;
     if (degraded) return 'failed';
-    if (link === 'ready') return link;
     return cloudReady() ? 'ok' : '';
   }
 
@@ -770,25 +735,16 @@ async function enterRoom(box, conductor) {
     return probing;
   }
 
-  /**
-   * 返回是否连上；期间用户改了选择则返回 null，且不动任何状态。
-   * 不是用户手动连的，就不在正说着的本地对话中途切到 GPT。
-   */
-  async function connect(ticket, manual = false) {
+  async function connect(ticket) {
     const spent = degraded === 'QUOTA';
     link = 'connecting';
     degraded = '';
     paintStatus();
     const ok = await probe();
     if (ticket !== modeTicket) return null;
-    link = ok ? (run && !manual ? 'ready' : 'ok') : '';
+    link = ok ? 'ok' : '';
     if (!ok) degraded = spent ? 'QUOTA' : 'OFFLINE'; // 额度用完时探测也是失败，别当成断线去反复重连
     return ok;
-  }
-
-  /** 恢复后正式切回 GPT：只在本地对话结束或用户主动发起时调用。 */
-  function adopt() {
-    if (link === 'ready') link = 'ok';
   }
 
   function unwatch() {
@@ -802,17 +758,17 @@ async function enterRoom(box, conductor) {
     if (!canWatch()) return;
     let wait = 0;
     if (canHeal()) wait = RETRY_WAITS[Math.min(tries, RETRY_WAITS.length - 1)];
-    else if (link === 'ok' || link === 'ready') wait = misses ? RETRY_WAITS[0] : BEAT;
+    else if (link === 'ok') wait = misses ? RETRY_WAITS[0] : BEAT;
     if (wait) watchTimer = setTimeout(check, wait);
   }
 
-  /** 后台查一次。只改连接状态，从不发起对话，也不打断正在进行的回合。 */
+  /** 后台探测成功时，恢复等待联网的对话。 */
   async function check() {
     unwatch();
     if (!canWatch()) return;
     const healing = canHeal();
     // GPT 回合进行中不查，通不通由回合自己知道
-    if (!healing && link !== 'ready' && (link !== 'ok' || run)) {
+    if (!healing && (link !== 'ok' || run)) {
       misses = 0;
       watch();
       return;
@@ -822,10 +778,9 @@ async function enterRoom(box, conductor) {
     if (ticket !== watchTicket) return;
     if (healing && ok) {
       degraded = '';
-      fails = 0;
       misses = 0;
       tries = 0;
-      link = 'ready';
+      link = 'ok';
       conductor.resetCloud();
     } else if (healing) tries += 1;
     else if (ok || (link === 'ok' && run)) misses = 0;
@@ -838,7 +793,7 @@ async function enterRoom(box, conductor) {
         tries = 0;
       }
     }
-    if (!run) adopt();
+    startPending();
     paintStatus();
     watch();
   }
@@ -846,6 +801,7 @@ async function enterRoom(box, conductor) {
   /** 页面隐藏或离开：停掉看护，进行中的检查结果作废。 */
   function leave() {
     away = true;
+    pending = null;
     unwatch();
   }
 
@@ -853,62 +809,55 @@ async function enterRoom(box, conductor) {
   function wake() {
     if (document.hidden) return;
     away = false;
+    if (firstVisit) { enterChat(); return; }
     if (!wantsCloud() || link === 'asking' || link === 'connecting') return;
     if (!link && !degraded) { rejoinCloud(); return; } // 进门时页面在后台，还没连过
-    if (!run) adopt();
+    startPending();
     tries = 0;
     paintStatus();
     if (!probing && performance.now() - checkedAt < WAKE_GAP) watch();
     else check();
   }
 
-  async function setMode(mode) {
-    if (mode === 'local') {
-      modeTicket += 1;
-      const changed = cfg.mode !== 'local';
-      const wasCloud = cloudReady();
-      if (link === 'connecting') toast('已取消连接，继续用本地');
-      else if (canHeal()) toast('已停止重连，继续用本地');
-      unwatch();
-      link = '';
-      cfg.mode = 'local';
-      degraded = '';
-      fails = 0;
-      if (wasCloud) retune();
-      if (changed) persist();
-      paintStatus();
-      return;
-    }
+  function enterChat() {
+    if (!firstVisit || document.hidden || away) return;
+    firstVisit = false;
+    auto = true;
+    pending = { warm: 450 };
+    if (wantsCloud()) rejoinCloud();
+    else setMode('cloud');
+  }
+
+  async function setMode() {
     if (cloudReady() || link === 'asking' || link === 'connecting') return;
     modeTicket += 1;
     const ticket = modeTicket;
     if (!cfg.consent) {
       link = 'asking';
       const agreed = await ask({
-        title: '改用 GPT 回复？',
-        text: '每次最多发送最近 12 条模拟文字。使用群主的 API，按实际用量计费。自动聊天不限轮数，离开页面会暂停。断线时暂用本地并自动重连（重连不计费），恢复后继续用 GPT。',
+        title: '连接 GPT 并开始聊天？',
+        text: '每次最多发送最近 12 条模拟文字，以及你在其中引用的原话（每段最多 80 字）。使用群主的 API，按实际用量计费。自动聊天不限轮数，离开页面会暂停。进房后自动聊天，点暂停即可停止。断线时不生成回复，重连后继续。',
         yes: '同意并使用',
-        no: '继续用本地',
+        no: '暂不连接',
       });
       if (ticket !== modeTicket) return;
-      if (!agreed) { link = ''; paintStatus(); return; }
+      if (!agreed) { link = ''; stopAll(); return; }
       cfg.consent = true;
     }
     // 同意并选了 GPT 就记住，这次没连上也保留
     unwatch();
     cfg.mode = 'cloud';
-    fails = 0;
     tries = 0;
     misses = 0;
     slumps = 0;
     persist();
     toast('正在连接 GPT…');
-    const ok = await connect(ticket, true);
+    const ok = await connect(ticket);
     if (ok === null) return;
     if (ok) {
       conductor.resetCloud(); // 手动探测成功，旧的故障冷却作废
-      toast('已连上 GPT');
-    } else toast(`GPT 暂时连不上，先用本地${canHeal() ? '，将自动重连' : ''}`);
+      startPending();
+    } else toast('GPT 暂时连不上，请稍后重试');
     paintStatus();
     watch();
   }
@@ -916,70 +865,18 @@ async function enterRoom(box, conductor) {
   /** 进门时恢复上次的 GPT 偏好：先显示连接中，连上了才算数。页面在后台时等回到前台再连。 */
   async function rejoinCloud() {
     if (!canWatch() || await connect(modeTicket) === null) return;
+    startPending();
     paintStatus();
     watch();
   }
 
   function modeNote() {
     const state = linkState();
-    if (state === 'connecting') return '正在连接 GPT，最多等半分钟。点「本地」可取消。';
-    if (state === 'failed') {
-      return canHeal()
-        ? `${reasonText(degraded)}，暂用本地，将自动重连。可点「重试 GPT」现在就试，点「本地」停止重连。`
-        : `${reasonText(degraded)}，暂用本地。点「重试 GPT」再试一次。`;
-    }
-    if (state === 'ready') return 'GPT 已恢复，本地这段说完或你下次发言时切回，按实际用量计费。点「本地」可不切回。';
-    if (state === 'ok') return '已连上 GPT。每次最多发送最近 12 条模拟文字。使用群主的 API，按实际用量计费';
-    return '在这台设备上生成，不产生费用';
-  }
-
-  /* ---------- 开场：固定走本地，不产生费用 ---------- */
-
-  async function openingScript() {
-    const scene = pickScene(data.openings, speakers());
-    if (!scene) return seededScript();
-    // 被嫌“表情太多”的人，开场也不替 TA 配贴图
-    const owned = data.stickers.map((s) => ({
-      ...s, owners: (s.owners ?? []).filter((pid) => !cfg.tuning[pid]?.includes('emoji')),
-    }));
-    return sceneMessages(scene, owned);
-  }
-
-  /** 围绕一个话题聊几句。auto 必须为 false：调度器只有自动模式才会转场。 */
-  async function seededTalk(seed) {
-    const made = [];
-    const signal = new AbortController().signal;
-    let t = Date.now() - 4 * 60 * 1000;
-    try {
-      for (let i = 0; i < 8 && made.length < 5; i += 1) {
-        const res = await within(conductor.step({
-          messages: toConductor(made), self: cfg.self, enabled: speakers(),
-          seed: made.length ? '' : seed, auto: false, cloud: false, tuning: cfg.tuning, signal,
-        }), 1500);
-        if (!res.p) continue;
-        for (const line of res.lines) {
-          const x = String(line.x ?? '');
-          const sid = stickers.has(line.sid) ? line.sid : '';
-          if (!x && !sid) continue;
-          t += clamp(Number(line.after) || 0, 900, 15000);
-          made.push({ p: res.p, x, sid, human: false, t });
-        }
-        t += 4000 + Math.random() * 9000;
-      }
-    } catch { /* 有几句用几句 */ }
-    return made;
-  }
-
-  /** 没有可用场景（没资料、在场的人太少）时：试几个话题，取第一个有人接的；都没人接就只留一句开头。 */
-  async function seededScript() {
-    if (!speakers().length) return [];
-    let best = [];
-    for (const seed of shuffle(data.seeds).slice(0, 3)) {
-      const made = await seededTalk(seed);
-      if (made.length > best.length) best = made;
-      if (new Set(made.map((m) => m.p)).size > 1) { best = made; break; }
-    }
-    return settle(best);
+    if (state === 'connecting') return '正在连接 GPT，请稍候。';
+    if (state === 'failed') return reasonText(degraded) + (canHeal()
+      ? '，将自动重连。也可以点上方重试。' : '，请点上方重试。');
+    if (state === 'ok') return '每次最多发送最近 12 条模拟文字，以及你在其中引用的原话（每段最多 80 字）。使用群主的 API，按实际用量计费。';
+    return '连接后由 GPT 生成回复。';
   }
 
   /* ---------- 发送与输入 ---------- */
@@ -987,7 +884,6 @@ async function enterRoom(box, conductor) {
   function say(message) {
     push({ p: cfg.self, human: true, t: Date.now(), q: quoted, ...message });
     setQuote(null);
-    adopt();
     // 稍等一下再回应，连发几条只触发一次
     startRun({ turns: replyTurns(), warm: 750 });
   }
@@ -1052,9 +948,10 @@ async function enterRoom(box, conductor) {
   }
 
   function setQuote(m) {
-    quoted = m ? { id: m.id, p: m.p, x: brief(m).slice(0, 80) } : null;
+    // 本机留全文，外发前先隐去昵称再截短；先截短会留下认不出的半个昵称
+    quoted = m ? { id: m.id, p: m.p, x: brief(m).slice(0, 500) } : null;
     $('quote').hidden = !quoted;
-    if (quoted) $('quote-text').textContent = `${person(m.p).name}：${quoted.x}`;
+    if (quoted) $('quote-text').textContent = `${person(m.p).name}：${quoted.x.slice(0, QUOTE_SHOW)}`;
   }
 
   function quote(m) {
@@ -1071,14 +968,12 @@ async function enterRoom(box, conductor) {
     tray.close();
     toBottom();
     tip(`新话题 · ${seed}`);
-    adopt();
-    startRun({ turns: cloudReady() ? 3 : 4, seed: seed.slice(0, 140) });
+    startRun({ turns: 3, seed: seed.slice(0, 140) });
   }
 
   function nudge(pid) {
     ensureRole(pid);
     layers.closeAll();
-    adopt();
     startRun({ turns: pick([1, 2]), only: pid });
   }
 
@@ -1196,6 +1091,12 @@ async function enterRoom(box, conductor) {
       other && h('button', {
         text: '不像 TA', 'data-act': 'tune', onclick: () => { layers.close(menu); tuning.open(m.p); },
       }));
+    if (!m.human) {
+      const label = { gpt: 'GPT 生成', local: '本地模拟', opening: '本地开场', fallback: 'GPT 未返回，已用本地回复', sticker: '本地表情' };
+      const caption = label[m.source] || '旧消息，未记录来源';
+      panel.dataset.source = caption;
+      panel.setAttribute('aria-label', caption);
+    }
     menu.replaceChildren(panel);
     layers.open(menu);
     const frame = app.getBoundingClientRect();
@@ -1275,7 +1176,7 @@ async function enterRoom(box, conductor) {
     viewSticker: (id) => viewer.open(id),
   };
   const ctx = {
-    data, cfg, images, layers, actions, person, avatar, badge, isRole, modeNote, shownMode, linkState, autoOn: () => auto,
+    data, cfg, images, layers, actions, person, avatar, badge, isRole, modeNote, linkState, autoOn: () => auto,
   };
   const settings = createSettings(ctx);
   const members = createMembers(ctx);
@@ -1343,14 +1244,13 @@ async function enterRoom(box, conductor) {
       if (auto) pauseAway();
       else if (run) {
         const { left, seed, only } = run;
-        const local = run.local || !cloudReady(); // 本地说到一半的，回来仍用本地说完
         stopRun();
-        if (left > 0) resume = { turns: left, seed, only, local, warm: 600 };
+        if (left > 0) resume = { turns: left, seed, only, warm: 600 };
       }
       flush();
     } else {
-      if (resume) startRun(resume);
       wake();
+      if (resume) startRun(resume);
     }
   });
   window.addEventListener('pagehide', () => { leave(); stopAll(); flush(); });
@@ -1369,12 +1269,10 @@ async function enterRoom(box, conductor) {
   fitViewport();
 
   const past = cfg.autosave ? saved.map((m) => ({ ...m })) : [];
-  // 优先级：接着上次 > 主动清空后留白 > 新开场。开场本身已经完整，不再自动加聊
-  const script = past.length || cleared ? past : await openingScript();
   app.hidden = false;
   fitInput();
-  useMessages(script);
+  useMessages(past);
   paintStatus();
-  if (!past.length && script.length) persist();
-  if (cfg.mode === 'cloud') rejoinCloud();
+  firstVisit = true;
+  enterChat();
 }

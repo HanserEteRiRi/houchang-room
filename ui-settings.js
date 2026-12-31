@@ -42,11 +42,12 @@ export function createSettings(ctx) {
   function build() {
     built = true;
     const modeNote = h('p', { class: 'cell-note', role: 'status' });
-    const modeCaption = (value) => {
+    const connect = h('button', { class: 'cell center', onclick: () => actions.setMode('cloud') });
+    painters.push(() => {
       const state = ctx.linkState();
-      if (value === 'local') return state === 'connecting' ? '本地·取消' : null;
-      return { connecting: '连接中…', ready: '切回 GPT', ok: 'GPT 已连', failed: '重试 GPT' }[state];
-    };
+      connect.textContent = { connecting: '连接中…', ok: 'GPT 服务已连接', failed: '重试连接 GPT' }[state] || '连接 GPT';
+      connect.disabled = state === 'ok' || state === 'connecting';
+    });
     const pickedCount = h('span', { class: 'group-side' });
     painters.push(() => {
       modeNote.textContent = ctx.modeNote();
@@ -68,7 +69,7 @@ export function createSettings(ctx) {
     marks.mode = h('section', { class: 'group' },
       h('h2', { text: 'AI 回复' }),
       h('div', { class: 'card' },
-        segment('回复方式', [['local', '本地'], ['cloud', 'GPT']], ctx.shownMode, actions.setMode, modeCaption),
+        connect,
         modeNote,
         toggle('让大家自己聊', () => ctx.autoOn(), actions.setAuto),
         segment('节奏', [['slow', '慢'], ['normal', '正常'], ['fast', '快']], () => cfg.speed,
